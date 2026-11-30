@@ -5,7 +5,10 @@ import pytest
 import useq
 from pymmcore_plus import CMMCorePlus
 
-from pymmcore_widgets.hcs._plate_calibration_widget import PlateCalibrationWidget
+from pymmcore_widgets.hcs._plate_calibration_widget import (
+    PlateCalibrationWidget,
+    fit_plate_pose,
+)
 from pymmcore_widgets.useq_widgets._well_plate_widget import DATA_POSITION
 
 
@@ -487,3 +490,30 @@ def test_calibration_fits_a1_at_nominal_spacing(qtbot, indices) -> None:
     # least squares at the plan's spacing: the residuals balance out
     assert np.abs(residuals.sum(axis=0)).max() < 1
     assert np.hypot(*residuals.T).max() < 100 * (1 - 1 / len(indices)) + 1
+
+
+def test_single_well_calibration_places_a1_from_well_index(qtbot) -> None:
+    """One calibrated well that is not A1 still gives A1 at the nominal spacing."""
+    plate = useq.WellPlate.from_str("96-well")
+    wdg = PlateCalibrationWidget()
+    qtbot.addWidget(wdg)
+    wdg.setValue(plate)
+    wdg._min_wells_required = 1  # only a 1x1 plate allows it, A1 being its only well
+    wdg._calibrated_wells = {(2, 3): (1000.0, 2000.0)}
+
+    result = wdg._origin_spacing_rotation()
+    assert result is not None
+    origin, spacing, rotation = result
+    sx, sy = plate.well_spacing
+    assert origin == (1000.0 - 3 * sx * 1000, 2000.0 + 2 * sy * 1000)
+    assert spacing == plate.well_spacing
+    assert rotation == 0.0
+    plan = useq.WellPlatePlan(plate=plate, a1_center_xy=origin, rotation=rotation)
+    well = plan.all_well_positions[2 * plate.columns + 3]
+    assert (well.x, well.y) == pytest.approx((1000.0, 2000.0))
+
+
+def test_fit_plate_pose_rejects_coincident_wells() -> None:
+    """A single well index cannot set a rotation."""
+    with pytest.raises(ValueError, match="coincident"):
+        fit_plate_pose({(1, 1): (0.0, 0.0)}, (9.0, 9.0))

@@ -279,9 +279,11 @@ class PlateCalibrationWidget(QWidget):
             return None
 
         if len(self._calibrated_wells) == 1:
-            # Single well: use center, plate spacing, no rotation
-            center = next(iter(self._calibrated_wells.values()))
-            return center, self._current_plate.well_spacing, 0.0
+            # Single well: it fixes the origin only (nominal spacing, no rotation)
+            (row, col), (x, y) = next(iter(self._calibrated_wells.items()))
+            sx, sy = self._current_plate.well_spacing
+            a1 = (round(x - col * sx * 1000, 4), round(y + row * sy * 1000, 4))
+            return a1, self._current_plate.well_spacing, 0.0
 
         # Check if all calibrated wells are collinear (single row or column)
         rows_set = {r for r, _ in self._calibrated_wells}
@@ -476,6 +478,8 @@ def fit_plate_pose(
     )
     nominal *= 1000  # mm -> µm
     u, q = nominal - nominal.mean(axis=0), measured - measured.mean(axis=0)
+    if not np.any(u):
+        raise ValueError("Well centers are coincident; cannot determine rotation.")
     # 2D Procrustes: the angle that best rotates the nominal onto the measured offsets
     cross = np.sum(u[:, 0] * q[:, 1] - u[:, 1] * q[:, 0])
     rotation = round(float(np.rad2deg(np.arctan2(cross, np.sum(u * q)))), 2)
