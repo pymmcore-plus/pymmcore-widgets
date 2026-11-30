@@ -158,6 +158,9 @@ class PlateCalibrationWidget(QWidget):
         self._current_plate = plate
         self._plate_view.drawPlate(plate)
 
+        # Set minimum wells required based on plate size
+        self._min_wells_required = min(3, plate.rows * plate.columns) if plate else 3
+
         # clear existing calibration widgets
         while self._calibration_widgets:
             wdg = self._calibration_widgets.popitem()[1]
@@ -267,25 +270,49 @@ class PlateCalibrationWidget(QWidget):
             The center-to-center distance in mm (pitch) between wells in the x and y
             directions.
         rotation : float
-                a1_center_xy : tuple[float, float]
             The rotation angle in degrees (anti-clockwise) of the plate.
         """
-        if not len(self._calibrated_wells) >= self._min_wells_required:
-            # not enough wells calibrated
+        if len(self._calibrated_wells) < self._min_wells_required:
             return None
 
-        try:
-            params = well_coords_affine(self._calibrated_wells)
-        except ValueError:
-            # collinear points
+        if self._current_plate is None:
             return None
 
-        a, b, ty, c, d, tx = params
-        unit_y = np.hypot(a, c) / 1000  # convert to mm
-        unit_x = np.hypot(b, d) / 1000  # convert to mm
-        rotation = round(np.rad2deg(np.arctan2(c, a)), 2)
+        if len(self._calibrated_wells) == 1:
+            # Single well: it fixes the origin only (nominal spacing, no rotation)
+            (row, col), (x, y) = next(iter(self._calibrated_wells.items()))
+            sx, sy = self._current_plate.well_spacing
+            a1 = (round(x - col * sx * 1000, 4), round(y + row * sy * 1000, 4))
+            return a1, self._current_plate.well_spacing, 0.0
 
-        return (round(tx, 4), round(ty, 4)), (unit_x, unit_y), rotation
+        # Check if all calibrated wells are collinear (single row or column)
+        rows_set = {r for r, _ in self._calibrated_wells}
+        cols_set = {c for _, c in self._calibrated_wells}
+
+        plate = self._current_plate
+        if len(rows_set) == 1 or len(cols_set) == 1:
+            # Collinear: 2+ wells all in one row or one column
+            is_single_row = len(rows_set) == 1
+            measured = collinear_spacing(self._calibrated_wells, is_single_row)
+            if measured < 1e-6:
+                return None  # wells are coincident
+            spacing = (
+                (measured, plate.well_spacing[1])
+                if is_single_row
+                else (plate.well_spacing[0], measured)
+            )
+        else:
+            # Non-collinear: 3+ wells, use full affine transformation
+            try:
+                a, b, _, c, d, _ = well_coords_affine(self._calibrated_wells)
+            except ValueError:
+                return None  # collinear points (e.g. diagonal)
+            spacing = (np.hypot(b, d) / 1000, np.hypot(a, c) / 1000)  # mm
+
+        # the plan lays wells out at the plate's nominal spacing, so A1 and rotation
+        # are fitted at that spacing; the measured spacing is only reported
+        origin, rotation = fit_plate_pose(self._calibrated_wells, plate.well_spacing)
+        return origin, spacing, rotation
 
     def _get_or_create_well_calibration_widget(
         self, idx: tuple[int, int]
@@ -360,12 +387,13 @@ class PlateCalibrationWidget(QWidget):
             txt = "<strong>Plate calibrated.</strong>"
             ico = QIconifyIcon(CALIBRATED_ICON, color=GREEN)
             if self._current_plate is not None:
-                spacing_diff = abs(spacing[0] - self._current_plate.well_spacing[0])
+                plate_sp = self._current_plate.well_spacing[0]
+                spacing_diff = abs(spacing[0] - plate_sp)
                 # if spacing is more than 5% different from the plate spacing...
-                if spacing_diff > 0.05 * self._current_plate.well_spacing[0]:
+                if plate_sp > 0 and spacing_diff > 0.05 * plate_sp:
                     txt += (
                         "<font color='red'>   Expected well spacing of "
-                        f"{self._current_plate.well_spacing[0]:.2f} mm, "
+                        f"{plate_sp:.2f} mm, "
                         f"calibrated at {spacing[0]:.2f}</font>"
                     )
                     ico = style.standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
@@ -420,3 +448,43 @@ def well_coords_affine(
         raise ValueError("Underdetermined system of equations. Are points collinear?")
 
     return tuple(params)
+
+
+def collinear_spacing(
+    index_coordinates: Mapping[tuple[int, int], tuple[float, float]],
+    is_single_row: bool,
+) -> float:
+    """Return the measured spacing (mm) of wells in a single row or column."""
+    varying = [c if is_single_row else -r for r, c in index_coordinates]
+    design = np.column_stack([varying, np.ones(len(varying))])
+    centers = np.array(list(index_coordinates.values()))
+    (slope, _), *_ = np.linalg.lstsq(design, centers, rcond=None)
+    return float(np.linalg.norm(slope) / 1000)
+
+
+def fit_plate_pose(
+    index_coordinates: Mapping[tuple[int, int], tuple[float, float]],
+    well_spacing: tuple[float, float],
+) -> tuple[tuple[float, float], float]:
+    """Return the least-squares A1 center (µm) and rotation (deg) at a fixed spacing.
+
+    Uses the `useq.WellPlatePlan` model, where well (row, col) is at
+    A1 + R(rotation) @ (col * spacing_x, -row * spacing_y), with spacing in mm.
+    """
+    indices = np.array(list(index_coordinates), dtype=float)
+    measured = np.array(list(index_coordinates.values()), dtype=float)
+    nominal = np.column_stack(
+        [indices[:, 1] * well_spacing[0], -indices[:, 0] * well_spacing[1]]
+    )
+    nominal *= 1000  # mm -> µm
+    u, q = nominal - nominal.mean(axis=0), measured - measured.mean(axis=0)
+    if not np.any(u):
+        raise ValueError("Well centers are coincident; cannot determine rotation.")
+    # 2D Procrustes: the angle that best rotates the nominal onto the measured offsets
+    cross = np.sum(u[:, 0] * q[:, 1] - u[:, 1] * q[:, 0])
+    rotation = round(float(np.rad2deg(np.arctan2(cross, np.sum(u * q)))), 2)
+    # place A1 for the rounded angle that the plan will use
+    theta = np.deg2rad(rotation)
+    rot = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+    tx, ty = measured.mean(axis=0) - rot @ nominal.mean(axis=0)
+    return (round(float(tx), 4), round(float(ty), 4)), rotation
