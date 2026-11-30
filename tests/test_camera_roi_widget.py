@@ -349,6 +349,10 @@ def test_pixel_size_changed_without_camera(qtbot: QtBot):
     assert cam.camera == "Camera"
 
     mmc.unloadAllDevices()
+    mmc.events.pixelSizeChanged.emit(2.0)
+
     mmc.events.systemConfigurationLoaded.emit()
     assert cam.camera == ""
-    mmc.events.pixelSizeChanged.emit(2.0)
+    assert cam.camera_roi_combo.count() == 0
+    assert cam.lbl_info.text() == "...."
+    mmc.events.pixelSizeChanged.emit(3.0)

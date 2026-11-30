@@ -234,6 +234,10 @@ class CameraRoiWidget(QWidget):
             self._cameras.clear()
             with signals_blocked(self.camera_combo):
                 self.camera_combo.clear()
+            with signals_blocked(self.camera_roi_combo):
+                self.camera_roi_combo.clear()
+            self.lbl_info.setText("....")
+            self.lbl_info.setStyleSheet("")
             self._enable(False)
             return
 
