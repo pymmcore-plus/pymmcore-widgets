@@ -222,15 +222,35 @@ def test_spacing_follows_the_style(wdg: HardwareConfigWidget) -> None:
                 return 17
             return int(super().pixelMetric(metric, *args))
 
-    assert wdg.layout().spacing() == wdg.style().pixelMetric(
-        QStyle.PixelMetric.PM_ButtonMargin
-    )
+    margin = wdg.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
+    assert wdg._buttons.layout().spacing() == margin
     style = Style()
     style.setParent(wdg)
     wdg.setStyle(style)
-    for layout in (wdg.layout(), wdg._buttons.layout()):
-        assert layout.spacing() == 17
+    assert wdg._buttons.layout().spacing() == 17
     assert wdg.layout().contentsMargins().top() == 17
+    assert wdg._splitter.handleWidth() == wdg._details.handleWidth() == 35
+
+
+def test_lines_between_the_panes_meet(wdg: HardwareConfigWidget, qtbot: QtBot) -> None:
+    wdg.show()
+    qtbot.waitExposed(wdg)
+    image = wdg.grab().toImage()
+    ratio = image.devicePixelRatio()
+    gray = QColor(Qt.GlobalColor.gray).name()
+
+    line = wdg.findChild(SeparatorWidget)
+    bottom = line.mapTo(wdg, line.rect().bottomLeft()).y()
+    for i in (1, 2):
+        handle = wdg._splitter.handle(i)
+        rect = handle.rect().translated(handle.mapTo(wdg, handle.rect().topLeft()))
+        assert rect.top() == bottom + 1
+        row = [
+            image.pixelColor(x, int(rect.center().y() * ratio)).name()
+            for x in range(int(rect.left() * ratio), int(rect.right() * ratio))
+        ]
+        assert gray in row
+        assert row[0] != gray and row[-1] != gray
 
 
 # ---------------------------- adding and removing ----------------------------

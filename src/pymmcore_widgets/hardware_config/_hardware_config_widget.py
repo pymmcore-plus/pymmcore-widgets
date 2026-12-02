@@ -15,7 +15,6 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QMessageBox,
     QPushButton,
-    QSplitter,
     QStyle,
     QVBoxLayout,
     QWidget,
@@ -29,6 +28,7 @@ from ._panes import (
     AvailableDevicesPane,
     CoreRolesPane,
     InstalledDevicesPane,
+    LineSplitter,
     set_button_icon,
     unique_label,
 )
@@ -127,12 +127,12 @@ class HardwareConfigWidget(QWidget):
         self._available_layout.setContentsMargins(0, 0, 0, 0)
         self._available_layout.addWidget(self._available, 1)
 
-        self._details = QSplitter(Qt.Orientation.Vertical)
+        self._details = LineSplitter(Qt.Orientation.Vertical)
         self._details.addWidget(self._installed)
         self._details.addWidget(self._setup)
 
         # available devices | installed devices over settings | default devices
-        self._splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter = LineSplitter(Qt.Orientation.Horizontal)
         self._splitter.addWidget(available)
         self._splitter.addWidget(self._details)
         self._splitter.addWidget(self._roles)
@@ -159,6 +159,7 @@ class HardwareConfigWidget(QWidget):
         buttons_layout.addWidget(SeparatorWidget())
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(0)
         layout.addWidget(self._buttons)
         layout.addWidget(self._splitter, 1)
         self._update_spacing()
@@ -385,13 +386,17 @@ class HardwareConfigWidget(QWidget):
             self._update_spacing()
 
     def _update_spacing(self) -> None:
-        """Use the style's button margin around the buttons, and the line below."""
+        """Use the style's button margin around the buttons and the lines."""
         # the layout spacing and margin of some styles are much larger
         spacing = self.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
-        for layout in (self._buttons.layout(), self.layout()):
-            layout.setSpacing(spacing)
+        self._buttons.layout().setSpacing(spacing)
         left, _, right, bottom = self.layout().getContentsMargins()
         self.layout().setContentsMargins(left, spacing, right, bottom)
+        for splitter in (self._splitter, self._details):
+            splitter.setHandleWidth(2 * spacing + 1)
+        # in the panes rather than above them, so that the lines meet
+        for i in range(self._splitter.count()):
+            self._splitter.widget(i).setContentsMargins(0, spacing, 0, 0)
 
     def _update_icons(self) -> None:
         for button, icon in self._button_icons.items():
