@@ -6,9 +6,9 @@ import logging
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
-from pymmcore_plus import CMMCorePlus, DeviceType, Keyword
+from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, Keyword
 from pymmcore_plus.model import Device, Microscope
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QMessageBox,
     QSplitter,
@@ -21,6 +21,7 @@ from pymmcore_widgets._busy import BusyOverlay, busy
 from ._panes import (
     CORE_ROLES,
     AvailableDevicesPane,
+    CoreRolesPane,
     InstalledDevicesPane,
     unique_label,
 )
@@ -52,8 +53,10 @@ class HardwareConfigWidget(QWidget):
     right away: nothing restores the previous system.
     """
 
+    statusMessage = Signal(str)
+
     # relative widths of the panes
-    _SPLIT = (2, 3)
+    _SPLIT = (10, 9, 6)
 
     def __init__(
         self, parent: QWidget | None = None, *, mmcore: CMMCorePlus | None = None
@@ -70,6 +73,7 @@ class HardwareConfigWidget(QWidget):
 
         self._available = self._create_available_pane()
         self._installed = InstalledDevicesPane()
+        self._roles = CoreRolesPane()
         self._setup = DeviceSetupPane()
         self._overlay = BusyOverlay(self)
 
@@ -87,6 +91,7 @@ class HardwareConfigWidget(QWidget):
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.addWidget(available)
         self._splitter.addWidget(details)
+        self._splitter.addWidget(self._roles)
         for i, stretch in enumerate(self._SPLIT):
             self._splitter.setStretchFactor(i, stretch)
 
@@ -96,15 +101,21 @@ class HardwareConfigWidget(QWidget):
         self._available.deviceSelected.connect(self._on_available_selected)
         self._installed.deviceSelected.connect(self._on_installed_selected)
         self._installed.removeRequested.connect(self._on_remove_requested)
+        self._roles.roleChanged.connect(self._on_role_changed)
         self._setup.addRequested.connect(self._begin_add)
         self._setup.addConfirmed.connect(self._finish_add)
         self._setup.addCancelled.connect(self._cancel_add)
         self._setup.peripheralsRequested.connect(self._add_peripherals)
         self._setup.propertyChanged.connect(self._on_property_changed)
+        self._setup.delayChanged.connect(self._on_delay_changed)
+        self._setup.renameRequested.connect(self._rename_device)
+        self._setup.stateLabelChanged.connect(self._on_state_label_changed)
+        self._setup.focusDirectionChanged.connect(self._on_focus_direction_changed)
         self._setup.portSelected.connect(self._on_port_selected)
 
         events = self._core.events
         events.systemConfigurationLoaded.connect(self._on_system_config_loaded)
+        events.propertyChanged.connect(self._on_core_property_changed)
         self.destroyed.connect(self._disconnect)
 
         self.reloadModel()
@@ -157,9 +168,14 @@ class HardwareConfigWidget(QWidget):
     def _disconnect(self) -> None:
         events = self._core.events
         events.systemConfigurationLoaded.disconnect(self._on_system_config_loaded)
+        events.propertyChanged.disconnect(self._on_core_property_changed)
 
     def _on_system_config_loaded(self) -> None:
         self._reload("Loading configuration…")
+
+    def _on_core_property_changed(self, device: str, prop: str, _value: str) -> None:
+        if device == Keyword.CoreDevice and prop in self._roles.ROLES:
+            self._refresh_roles()
 
     # ------------------------- Refreshing -------------------------
 
@@ -179,6 +195,7 @@ class HardwareConfigWidget(QWidget):
 
     def _refresh_all(self) -> None:
         self._refresh_devices()
+        self._refresh_roles()
         self._setup.show_empty()
 
     def _refresh_devices(self) -> None:
@@ -436,6 +453,80 @@ class HardwareConfigWidget(QWidget):
         except Exception as e:
             self._warn(f"Failed to set {prop.name!r}:\n\n{e}")
 
+    def _rename_device(self, dev: Device, new_name: str) -> None:
+        """Relabel an installed device.
+
+        MMCore identifies devices by label, so the device is unloaded and loaded
+        again under the new one, then references to the old one are repaired.
+        """
+        old_name = dev.name
+        if new_name in self._taken_labels():
+            self._warn(f"A device labelled {new_name!r} already exists.")
+            self._show_installed(dev)
+            return
+
+        try:
+            with self._settings_kept(dev):
+                with _carry_on(f"unload {dev.name!r}"):
+                    dev.unload(self._core)
+                dev.name = new_name
+                for prop in dev.properties:
+                    prop.device_name = new_name
+                dev.load(self._core)
+                if dev.parent_label:
+                    self._core.setParentLabel(dev.name, dev.parent_label)
+                self._initialize_device(dev)
+        except Exception as e:
+            self._warn(f"Failed to rename {old_name!r}:\n\n{e}")
+            self._reload("Reloading after failed rename…")
+            return
+
+        # peripherals point at their hub, and port users at their serial device
+        for other in self._model.devices:
+            if other.parent_label == old_name:
+                other.parent_label = new_name
+                with _carry_on(f"set the parent of {other.name!r}"):
+                    self._core.setParentLabel(other.name, new_name)
+            if other.port == old_name:
+                other.port = new_name
+
+        self._installed.set_devices(self._model.devices)
+        self._sync_roles()
+        self._show_installed(dev)
+        self.statusMessage.emit(f"Renamed {old_name} to {new_name}")
+
+    def _on_delay_changed(self, dev: Device, delay_ms: float) -> None:
+        self._set_delay(dev, delay_ms)
+
+    def _on_state_label_changed(self, dev: Device, state: int, label: str) -> None:
+        """Rename one position of a state device (filter wheel, turret, ...)."""
+        label = label.strip()
+        if not label or dev.labels[state] == label:
+            return
+        try:
+            self._core.defineStateLabel(dev.name, state, label)
+        except Exception as e:
+            self._warn(f"Failed to set label for state {state}:\n\n{e}")
+            self._show_installed(dev)
+            return
+        dev.set_label(state, label)
+        self.statusMessage.emit(f"Renamed state {state} of {dev.name} to {label!r}")
+
+    def _on_focus_direction_changed(
+        self, dev: Device, direction: FocusDirection
+    ) -> None:
+        """Set which way positive motion of a focus stage moves the objective."""
+        try:
+            self._core.setFocusDirection(dev.name, direction)
+        except Exception as e:
+            self._warn(f"Failed to set the focus direction of {dev.name!r}:\n\n{e}")
+            self._show_installed(dev)
+            return
+        dev.focus_direction = direction
+        self.statusMessage.emit(
+            f"Set the focus direction of {dev.name} to {direction.name}"
+        )
+
     # ------------------------- Default devices -------------------------
 
     def _core_role(self, role: str) -> str:
@@ -450,6 +541,10 @@ class HardwareConfigWidget(QWidget):
             for role, _, dev_type in CORE_ROLES
         }
 
+    def _refresh_roles(self) -> None:
+        current = {role: self._core_role(role) for role in self._roles.ROLES}
+        self._roles.set_roles(self._role_candidates(), current)
+
     def _sync_roles(self) -> None:
         """Fill each role that is empty or names a device that is gone.
 
@@ -462,6 +557,20 @@ class HardwareConfigWidget(QWidget):
             if labels and self._core_role(role) not in labels:
                 with _carry_on(f"set the Core {role} device"):
                     self._core.setProperty(Keyword.CoreDevice, role, labels[-1])
+        self._refresh_roles()
+
+    def _on_role_changed(self, role: str, label: str) -> None:
+        try:
+            self._core.setProperty(Keyword.CoreDevice, role, label)
+        except Exception as e:
+            self._warn(f"Failed to set {role}:\n\n{e}")
+            self._refresh_roles()
+            return
+        if role == self._roles.AUTO_SHUTTER:
+            state = "Enabled" if label == "1" else "Disabled"
+            self.statusMessage.emit(f"{state} Auto Shutter")
+        else:
+            self.statusMessage.emit(f"Set the default {role} device to {label}")
 
     # ------------------------- Messages -------------------------
 

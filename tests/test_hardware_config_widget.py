@@ -4,16 +4,19 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
 import pytest
-from pymmcore_plus import CMMCorePlus, DeviceType
+from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection
 from pymmcore_plus.model import Device, Microscope, Property
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
+    QTableWidget,
     QWidget,
 )
 
@@ -137,7 +140,7 @@ def test_filter_available_devices(wdg: HardwareConfigWidget) -> None:
 
 
 def test_table_rows_are_as_tall_as_a_combo_box(wdg: HardwareConfigWidget) -> None:
-    for pane in (wdg._available, wdg._installed):
+    for pane in (wdg._available, wdg._installed, wdg._roles):
         table = pane._table
         assert table.verticalHeader().isHidden()
         assert table.rowCount()
@@ -151,7 +154,7 @@ def test_tables_are_aligned_and_filter_stays_usable(
     wdg.show()
     qtbot.waitExposed(wdg)
 
-    panes = (wdg._available, wdg._installed)
+    panes = (wdg._available, wdg._installed, wdg._roles)
 
     def aligned() -> bool:
         tops = {p._table.mapTo(wdg, p._table.rect().topLeft()).y() for p in panes}
@@ -376,12 +379,15 @@ def test_deleted_widget_ignores_the_core(
 ) -> None:
     wdg = HardwareConfigWidget(mmcore=global_mmcore)
     wdg._reload = reload = Mock()
+    wdg._refresh_roles = refresh_roles = Mock()
     wdg.deleteLater()
     QCoreApplication.sendPostedEvents(wdg, QEvent.Type.DeferredDelete.value)
 
     global_mmcore.events.systemConfigurationLoaded.emit()
+    global_mmcore.events.propertyChanged.emit("Core", "Focus", "Z1")
     QCoreApplication.processEvents()
     reload.assert_not_called()
+    refresh_roles.assert_not_called()
 
 
 # ---------------------------- hubs ----------------------------
@@ -596,3 +602,191 @@ def test_failed_ports(with_port: HardwareConfigWidget, warning: Mock) -> None:
         wdg._finish_add()
     assert "Failed to initialize port" in warning.call_args.args[2]
     assert wdg._pending is not None
+
+
+# ---------------------------- renaming ----------------------------
+
+
+def _rename(wdg: HardwareConfigWidget, label: str, new: str) -> None:
+    _select_installed(wdg, label)
+    edit = next(e for e in wdg._setup.findChildren(QLineEdit) if e.text() == label)
+    edit.setText(new)
+    edit.editingFinished.emit()
+    _delete_old_widgets()
+
+
+def test_rename_device(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    global_mmcore.setFocusDevice("Z1")
+    global_mmcore.setDeviceDelayMs("Dichroic", 12)
+    wdg.reloadModel()
+
+    with qtbot.waitSignal(wdg.statusMessage):
+        _rename(wdg, "Z1", "Piezo")
+    assert global_mmcore.getFocusDevice() == "Piezo"
+    assert global_mmcore.getParentLabel("Piezo") == "DHub1"
+    assert "Piezo" in _installed_labels(wdg)
+    assert wdg._setup._title.text() == "Piezo"
+
+    _rename(wdg, "Dichroic", "Wheel")
+    assert global_mmcore.getDeviceDelayMs("Wheel") == 12
+    assert wdg.model.get_device("Wheel").delay_ms == 12
+
+    # with pre-init properties
+    prop = wdg.model.get_device("Camera").get_property("MaximumExposureMs")
+    wdg._setup.propertyChanged.emit(prop, "5000")
+    _rename(wdg, "Camera", "Camera2")
+    assert global_mmcore.getCameraDevice() == "Camera2"
+    assert float(global_mmcore.getProperty("Camera2", "MaximumExposureMs")) == 5000
+
+
+def test_renaming_updates_the_references(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    camera = wdg.model.get_device("Camera")
+    camera.properties.append(_PortProperty("Camera", "Port", "DHub", is_pre_init=True))
+    _rename(wdg, "DHub", "Hub")
+    assert global_mmcore.getParentLabel("XY") == "Hub"
+    assert wdg.model.get_device("XY").parent_label == "Hub"
+    assert camera.port == "Hub"
+
+
+def test_rename_to_a_label_in_use(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    _rename(wdg, "Z", "XY")
+    warning.assert_called_once()
+    assert global_mmcore.getDeviceName("XY") == "DXYStage"
+    assert "Z" in _installed_labels(wdg)
+
+
+def test_failed_rename_follows_the_core(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    with patch.object(Device, "load", side_effect=RuntimeError("no")):
+        _rename(wdg, "Z", "Focus")
+    warning.assert_called_once()
+    loaded = [d for d in global_mmcore.getLoadedDevices() if d != "Core"]
+    assert _installed_labels(wdg) == loaded
+
+
+# ---------------------------- other settings ----------------------------
+
+
+def test_state_labels(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot, warning: Mock
+) -> None:
+    _select_installed(wdg, "Objective")
+    table = wdg._setup.findChild(QTableWidget)
+    assert table.verticalHeader().isHidden()
+    assert table.rowHeight(0) == combo_box_height(table) + 1  # the grid line
+
+    with qtbot.waitSignal(wdg.statusMessage):
+        table.item(1, 1).setText("20X")
+    assert global_mmcore.getStateLabels("Objective")[1] == "20X"
+    assert wdg.model.get_device("Objective").labels[1] == "20X"
+
+    with patch.object(
+        global_mmcore, "defineStateLabel", side_effect=RuntimeError("no")
+    ):
+        wdg._setup.findChild(QTableWidget).item(1, 1).setText("30X")
+    warning.assert_called_once()
+    assert wdg.model.get_device("Objective").labels[1] == "20X"
+
+
+def _focus_direction_combo(wdg: HardwareConfigWidget) -> QComboBox | None:
+    _delete_old_widgets()
+    for combo in wdg._setup.findChildren(QComboBox):
+        if combo.findText("Positive Toward Sample") >= 0:
+            return combo
+    return None
+
+
+def test_focus_direction(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot, warning: Mock
+) -> None:
+    _select_installed(wdg, "Z")
+    combo = _focus_direction_combo(wdg)
+    with qtbot.waitSignal(wdg.statusMessage):
+        combo.setCurrentText("Positive Toward Sample")
+    assert global_mmcore.getFocusDirection("Z") is FocusDirection.TowardSample
+    z = wdg.model.get_device("Z")
+    assert z.focus_direction is FocusDirection.TowardSample
+
+    with patch.object(
+        global_mmcore, "setFocusDirection", side_effect=RuntimeError("no")
+    ):
+        combo.setCurrentText("Unknown")
+    warning.assert_called_once()
+    assert z.focus_direction is FocusDirection.TowardSample
+    assert _focus_direction_combo(wdg).currentText() == "Positive Toward Sample"
+
+    # only for single-axis stages
+    _select_installed(wdg, "XY")
+    assert _focus_direction_combo(wdg) is None
+
+
+@_needs("PLUS-1 (the model reads the focus direction)")
+def test_focus_direction_is_read_from_the_core(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    global_mmcore.setFocusDirection("Z", FocusDirection.AwayFromSample)
+    wdg.reloadModel()
+    _select_installed(wdg, "Z")
+    assert _focus_direction_combo(wdg).currentText() == "Positive Away From Sample"
+
+
+def test_delay(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> None:
+    _select_installed(wdg, "Dichroic")
+    wdg._setup.findChild(QDoubleSpinBox).setValue(25)
+    assert global_mmcore.getDeviceDelayMs("Dichroic") == 25
+    assert wdg.model.get_device("Dichroic").delay_ms == 25
+
+
+# ---------------------------- default devices ----------------------------
+
+
+def test_default_devices(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    focus = wdg._roles._combos["Focus"]
+    assert [focus.itemText(i) for i in range(focus.count())] == ["Z", "Z1"]
+    assert focus.currentText() == "Z"
+    assert wdg._roles._combos["XYStage"].currentText() == "XY"
+    # nothing installed can be an SLM
+    assert wdg._roles._combos["SLM"].currentText() == "(none)"
+    assert not wdg._roles._combos["SLM"].isEnabled()
+
+    with qtbot.waitSignal(wdg.statusMessage):
+        focus.setCurrentText("Z1")
+    assert global_mmcore.getFocusDevice() == "Z1"
+
+    with qtbot.waitSignal(wdg.statusMessage):
+        wdg._roles._auto_shutter.setCurrentText("Disabled")
+    assert not global_mmcore.getAutoShutter()
+
+    # they follow the installed devices
+    wdg._on_remove_requested(wdg.model.get_device("Z1"))
+    assert focus.currentText() == "Z"
+    assert global_mmcore.getFocusDevice() == "Z"
+
+
+def test_default_devices_follow_the_core(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    # the core reports these from its native callback, so not synchronously
+    global_mmcore.setFocusDevice("Z1")
+    qtbot.waitUntil(lambda: wdg._roles._combos["Focus"].currentText() == "Z1")
+    global_mmcore.setAutoShutter(False)
+    qtbot.waitUntil(lambda: wdg._roles._auto_shutter.currentText() == "Disabled")
+
+
+def test_failed_default_device(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    focus = wdg._roles._combos["Focus"]
+    with patch.object(global_mmcore, "setProperty", side_effect=RuntimeError("no")):
+        focus.setCurrentText("Z1")
+    warning.assert_called_once()
+    assert focus.currentText() == "Z"
