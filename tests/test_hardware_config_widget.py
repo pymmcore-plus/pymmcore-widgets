@@ -16,7 +16,9 @@ from qtpy.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProxyStyle,
     QPushButton,
+    QStyle,
     QTableWidget,
     QWidget,
 )
@@ -172,6 +174,7 @@ def test_tables_are_aligned_and_filter_stays_usable(
     for size, part in zip(sizes, wdg._SPLIT, strict=True):
         assert size == pytest.approx(sum(sizes) * part / sum(wdg._SPLIT), abs=3)
     assert aligned()
+    assert wdg._installed.height() == pytest.approx(wdg._setup.height(), abs=1)
 
     titles = wdg.findChildren(PaneTitle)
     assert len(titles) == 4
@@ -188,7 +191,9 @@ def test_tables_are_aligned_and_filter_stays_usable(
     pane = wdg._available
     narrowest = pane.minimumSizeHint().width()
     wdg._splitter.setSizes([narrowest, *sizes[1:]])
-    assert pane._filter.width() >= 100
+    placeholder = pane._filter.placeholderText()
+    text_width = pane._filter.fontMetrics().horizontalAdvance(placeholder)
+    assert pane._filter.width() > text_width
 
 
 @pytest.mark.parametrize("label, unique", [("Cam", "Cam"), ("XY", "XY-3")])
@@ -208,6 +213,24 @@ def test_icons_follow_the_palette(wdg: HardwareConfigWidget) -> None:
         for button in buttons:
             image = button.icon().pixmap(QSize(16, 16)).toImage()
             assert image.pixelColor(image.rect().center()).name() == name
+
+
+def test_spacing_follows_the_style(wdg: HardwareConfigWidget) -> None:
+    class Style(QProxyStyle):
+        def pixelMetric(self, metric: QStyle.PixelMetric, *args: object) -> int:
+            if metric == QStyle.PixelMetric.PM_ButtonMargin:
+                return 17
+            return int(super().pixelMetric(metric, *args))
+
+    assert wdg.layout().spacing() == wdg.style().pixelMetric(
+        QStyle.PixelMetric.PM_ButtonMargin
+    )
+    style = Style()
+    style.setParent(wdg)
+    wdg.setStyle(style)
+    for layout in (wdg.layout(), wdg._buttons.layout()):
+        assert layout.spacing() == 17
+    assert wdg.layout().contentsMargins().top() == 17
 
 
 # ---------------------------- adding and removing ----------------------------

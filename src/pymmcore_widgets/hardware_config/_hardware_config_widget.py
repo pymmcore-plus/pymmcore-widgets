@@ -16,6 +16,7 @@ from qtpy.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -41,7 +42,6 @@ if TYPE_CHECKING:
     from qtpy.QtGui import QResizeEvent, QShowEvent
 
 CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
-_SPACING = 6  # around the buttons and the line below them
 
 logger = logging.getLogger(__name__)
 
@@ -127,15 +127,14 @@ class HardwareConfigWidget(QWidget):
         self._available_layout.setContentsMargins(0, 0, 0, 0)
         self._available_layout.addWidget(self._available, 1)
 
-        details = QSplitter(Qt.Orientation.Vertical)
-        details.addWidget(self._installed)
-        details.addWidget(self._setup)
-        details.setSizes([500, 500])
+        self._details = QSplitter(Qt.Orientation.Vertical)
+        self._details.addWidget(self._installed)
+        self._details.addWidget(self._setup)
 
         # available devices | installed devices over settings | default devices
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.addWidget(available)
-        self._splitter.addWidget(details)
+        self._splitter.addWidget(self._details)
         self._splitter.addWidget(self._roles)
         for i, stretch in enumerate(self._SPLIT):
             self._splitter.setStretchFactor(i, stretch)
@@ -156,18 +155,14 @@ class HardwareConfigWidget(QWidget):
         buttons_row.addStretch()
         buttons_layout = QVBoxLayout(self._buttons)
         buttons_layout.setContentsMargins(0, 0, 0, 0)
-        buttons_layout.setSpacing(_SPACING)
         buttons_layout.addLayout(buttons_row)
         buttons_layout.addWidget(SeparatorWidget())
-        self._update_icons()
 
         layout = QVBoxLayout(self)
-        # some styles would leave a lot of space around the buttons
-        left, _, right, bottom = layout.getContentsMargins()
-        layout.setContentsMargins(left, _SPACING, right, bottom)
-        layout.setSpacing(_SPACING)
         layout.addWidget(self._buttons)
         layout.addWidget(self._splitter, 1)
+        self._update_spacing()
+        self._update_icons()
 
         self._available.deviceSelected.connect(self._on_available_selected)
         self._installed.deviceSelected.connect(self._on_installed_selected)
@@ -377,6 +372,7 @@ class HardwareConfigWidget(QWidget):
             width = self._splitter.width()
             total = sum(self._SPLIT)
             self._splitter.setSizes([width * part // total for part in self._SPLIT])
+            self._details.setSizes([self._details.height() // 2] * 2)
 
     def changeEvent(self, a0: QEvent | None) -> None:
         super().changeEvent(a0)
@@ -385,6 +381,17 @@ class HardwareConfigWidget(QWidget):
             QEvent.Type.StyleChange,
         ):
             self._update_icons()
+        if a0 is not None and a0.type() == QEvent.Type.StyleChange:
+            self._update_spacing()
+
+    def _update_spacing(self) -> None:
+        """Use the style's button margin around the buttons, and the line below."""
+        # the layout spacing and margin of some styles are much larger
+        spacing = self.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
+        for layout in (self._buttons.layout(), self.layout()):
+            layout.setSpacing(spacing)
+        left, _, right, bottom = self.layout().getContentsMargins()
+        self.layout().setContentsMargins(left, spacing, right, bottom)
 
     def _update_icons(self) -> None:
         for button, icon in self._button_icons.items():

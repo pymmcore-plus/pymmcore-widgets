@@ -44,8 +44,6 @@ CORE_ROLES: tuple[tuple[str, str, DeviceType], ...] = (
     (Keyword.CoreImageProcessor.value, "Image Processor", DeviceType.ImageProcessor),
 )
 
-_FILTER_MIN_WIDTH = 140
-
 
 def set_button_icon(button: QPushButton, key: str, palette: QPalette) -> None:
     """Draw the icon `key` on `button`, in the text color of `palette`."""
@@ -131,6 +129,15 @@ class _DeviceTable(QTableWidget):
             self.setItem(row, col, item)
 
 
+class _FilterEdit(QLineEdit):
+    """Line edit that stays wide enough for its placeholder text."""
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        text_width = self.fontMetrics().horizontalAdvance(self.placeholderText())
+        return QSize(hint.width() + text_width, hint.height())
+
+
 class AvailableDevicesPane(QWidget):
     """Every device offered by the installed device adapters."""
 
@@ -143,10 +150,9 @@ class AvailableDevicesPane(QWidget):
         self._devices: list[AvailableDevice] = []
         self._hub_libraries: set[str] = set()
 
-        self._filter = QLineEdit()
+        self._filter = _FilterEdit()
         self._filter.setPlaceholderText("Filter devices…")
         self._filter.setClearButtonEnabled(True)
-        self._filter.setMinimumWidth(_FILTER_MIN_WIDTH)
         self._filter.textChanged.connect(self._apply_filter)
 
         self._type = QComboBox()
