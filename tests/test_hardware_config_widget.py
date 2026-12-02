@@ -5,13 +5,14 @@ from unittest.mock import Mock, patch
 
 import pytest
 from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection
-from pymmcore_plus.model import Device, Microscope, Property
+from pymmcore_plus.model import AvailableDevice, Device, Microscope, Property
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -22,11 +23,14 @@ from qtpy.QtWidgets import (
 
 from pymmcore_widgets import HardwareConfigWidget
 from pymmcore_widgets._util import combo_box_height
-from pymmcore_widgets.hardware_config._panes import unique_label
+from pymmcore_widgets.hardware_config._panes import AvailableDevicesPane, unique_label
 from pymmcore_widgets.hardware_config._peripherals import PeripheralsDialog
+
+from .conftest import TEST_CONFIG
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from pytestqt.qtbot import QtBot
 
@@ -186,6 +190,7 @@ def test_unique_label(label: str, unique: str) -> None:
 def test_icons_follow_the_palette(wdg: HardwareConfigWidget) -> None:
     _select_available(wdg, "DCam")
     buttons = [_button(wdg._setup, "Add Device")]
+    buttons.extend(wdg._button_icons)
 
     for name in ("#ff0000", "#0000ff"):
         palette = wdg.palette()
@@ -205,6 +210,7 @@ def test_add_device(
     pending = _begin_add_dcam(wdg)
     assert pending.name == "DCam"  # the suggested label
     assert "DCam" not in _installed_labels(wdg)
+    assert not wdg.isDirty()
 
     prop = pending.get_property("MaximumExposureMs")
     wdg._setup.propertyChanged.emit(prop, "5000")
@@ -215,6 +221,7 @@ def test_add_device(
     assert wdg._setup._title.text() == "DCam"
     assert wdg.model.get_device("DCam").initialized
     assert float(global_mmcore.getProperty("DCam", "MaximumExposureMs")) == 5000
+    assert wdg.isDirty()
 
 
 def test_cancel_adding(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> None:
@@ -302,6 +309,7 @@ def test_remove_device(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) ->
     assert "Camera" not in global_mmcore.getLoadedDevices()
     assert "Camera" not in _installed_labels(wdg)
     assert not wdg._installed._remove_btn.isEnabled()
+    assert wdg.isDirty()
 
 
 def test_adding_and_removing_devices_fills_the_roles(
@@ -434,6 +442,7 @@ def test_add_peripherals(
         assert global_mmcore.getParentLabel("AddedCamera") == "DHub"
         assert global_mmcore.getCameraDevice() == "AddedCamera"
         assert wdg.model.get_device("AddedCamera").initialized
+        assert wdg.isDirty()
 
 
 def test_peripherals_select_all(wdg: HardwareConfigWidget, qtbot: QtBot) -> None:
@@ -628,6 +637,7 @@ def test_rename_device(
     assert global_mmcore.getParentLabel("Piezo") == "DHub1"
     assert "Piezo" in _installed_labels(wdg)
     assert wdg._setup._title.text() == "Piezo"
+    assert wdg.isDirty()
 
     _rename(wdg, "Dichroic", "Wheel")
     assert global_mmcore.getDeviceDelayMs("Wheel") == 12
@@ -686,6 +696,7 @@ def test_state_labels(
         table.item(1, 1).setText("20X")
     assert global_mmcore.getStateLabels("Objective")[1] == "20X"
     assert wdg.model.get_device("Objective").labels[1] == "20X"
+    assert wdg.isDirty()
 
     with patch.object(
         global_mmcore, "defineStateLabel", side_effect=RuntimeError("no")
@@ -713,6 +724,7 @@ def test_focus_direction(
     assert global_mmcore.getFocusDirection("Z") is FocusDirection.TowardSample
     z = wdg.model.get_device("Z")
     assert z.focus_direction is FocusDirection.TowardSample
+    assert wdg.isDirty()
 
     with patch.object(
         global_mmcore, "setFocusDirection", side_effect=RuntimeError("no")
@@ -742,6 +754,7 @@ def test_delay(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> None:
     wdg._setup.findChild(QDoubleSpinBox).setValue(25)
     assert global_mmcore.getDeviceDelayMs("Dichroic") == 25
     assert wdg.model.get_device("Dichroic").delay_ms == 25
+    assert wdg.isDirty()
 
 
 # ---------------------------- default devices ----------------------------
@@ -761,6 +774,7 @@ def test_default_devices(
     with qtbot.waitSignal(wdg.statusMessage):
         focus.setCurrentText("Z1")
     assert global_mmcore.getFocusDevice() == "Z1"
+    assert wdg.isDirty()
 
     with qtbot.waitSignal(wdg.statusMessage):
         wdg._roles._auto_shutter.setCurrentText("Disabled")
@@ -790,3 +804,319 @@ def test_failed_default_device(
         focus.setCurrentText("Z1")
     warning.assert_called_once()
     assert focus.currentText() == "Z"
+
+
+# ---------------------------- configuration files ----------------------------
+
+
+def _load(wdg: HardwareConfigWidget, path: str) -> None:
+    with patch.object(QFileDialog, "getOpenFileName", return_value=(path, "")):
+        _button(wdg, "Load…").click()
+
+
+def test_load_config(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    global_mmcore.setFocusDevice("Z1")
+    # which the core may report after loading
+    with qtbot.waitSignal(global_mmcore.events.systemConfigurationLoaded):
+        _load(wdg, TEST_CONFIG)
+
+    # applied by MMCore's own loader
+    assert global_mmcore.getCurrentConfig("System") == "Startup"
+    assert global_mmcore.getChannelGroup() == "Channel"
+    assert global_mmcore.getFocusDevice() == "Z"
+    assert wdg.model.config_file == TEST_CONFIG
+    assert not wdg.isDirty()
+
+
+def test_load_config_warns_of_failures(
+    wdg: HardwareConfigWidget, tmp_path: Path, warning: Mock
+) -> None:
+    missing = str(tmp_path / "missing.cfg")
+    with pytest.raises(FileNotFoundError):
+        wdg.loadFile(missing)
+    _load(wdg, missing)
+    warning.assert_called_once()
+    assert not wdg._loading
+
+    _load(wdg, "")  # dismissed
+    warning.assert_called_once()
+
+
+def test_loading_abandons_a_pending_add(wdg: HardwareConfigWidget) -> None:
+    _begin_add_dcam(wdg)
+    assert wdg.loadFile(TEST_CONFIG)
+    assert wdg._pending is None
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_unsaved_edits_are_discarded_only_if_confirmed(
+    wdg: HardwareConfigWidget, discard: bool
+) -> None:
+    wdg._on_remove_requested(wdg.model.get_device("Z1"))
+    buttons = QMessageBox.StandardButton
+    reply = buttons.Discard if discard else buttons.Cancel
+    with patch.object(QMessageBox, "question", return_value=reply):
+        _load(wdg, TEST_CONFIG)
+        assert ("Z1" in _installed_labels(wdg)) == discard
+        wdg._set_dirty(True)
+        _button(wdg, "New").click()
+        assert bool(_installed_labels(wdg)) != discard
+    assert wdg.isDirty() != discard
+
+
+def test_new_config(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> None:
+    global_mmcore.setAutoShutter(False)
+    _begin_add_dcam(wdg)
+    loaded = Mock()
+    global_mmcore.events.systemConfigurationLoaded.connect(loaded)
+    with patch.object(wdg, "_reload") as reload:
+        _button(wdg, "New").click()
+
+    assert global_mmcore.getLoadedDevices() == ("Core",)
+    assert not global_mmcore.getAvailableConfigGroups()
+    assert not global_mmcore.getAvailablePixelSizeConfigs()
+    assert global_mmcore.getAutoShutter()
+    assert wdg._roles._auto_shutter.currentText() == "Enabled"
+    assert wdg._pending is None
+    assert _installed_labels(wdg) == []
+    assert wdg.model.config_file == ""
+    assert not wdg.isDirty()
+    # others get to know once, and this widget doesn't answer its own reset
+    loaded.assert_called_once()
+    reload.assert_not_called()
+
+
+def test_reset_config_before_scan(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    calls = []
+
+    def before_scan() -> None:
+        assert global_mmcore.getLoadedDevices() == ("Core",)
+        calls.append("before_scan")
+
+    def list_available() -> list:
+        calls.append("list")
+        return []
+
+    wdg._list_available = list_available
+    wdg.resetConfig("Resetting…", before_scan=before_scan)
+    assert calls == ["before_scan", "list"]
+
+
+def test_save_config(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot, tmp_path: Path
+) -> None:
+    # edited elsewhere
+    global_mmcore.defineConfig("NewGroup", "NewPreset", "Camera", "Binning", "2")
+    global_mmcore.setFocusDevice("Z1")
+    wdg._set_dirty(True)
+
+    cfg = str(tmp_path / "saved.cfg")
+    with patch.object(QFileDialog, "getSaveFileName", return_value=(cfg, "")) as ask:
+        with qtbot.waitSignal(wdg.statusMessage):
+            _button(wdg, "Save…").click()
+    assert ask.call_args.args[2] == global_mmcore.systemConfigurationFile()
+    assert not wdg.isDirty()
+    assert wdg.model.config_file == cfg
+
+    core = CMMCorePlus()
+    core.loadSystemConfiguration(cfg)
+    assert core.getLoadedDevices() == global_mmcore.getLoadedDevices()
+    assert core.getAvailableConfigs("NewGroup") == ("NewPreset",)
+    assert core.getFocusDevice() == "Z1"
+    assert core.getAvailablePixelSizeConfigs()
+    core.unloadAllDevices()
+
+
+def test_dismissed_save(wdg: HardwareConfigWidget) -> None:
+    with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")):
+        assert not wdg.saveConfig()
+
+
+@_needs("PLUS-2 (the model saves every role)")
+def test_default_devices_are_saved(
+    wdg: HardwareConfigWidget, qtbot: QtBot, tmp_path: Path
+) -> None:
+    """Without a role in the file, MMCore picks the last device of each type."""
+    _add(wdg, "DXYStage", "XY2")
+    wdg._roles._combos["Focus"].setCurrentText("Z")
+    wdg._roles._auto_shutter.setCurrentText("Disabled")
+    cfg = str(tmp_path / "roles.cfg")
+    assert wdg.saveTo(cfg)
+
+    core = CMMCorePlus()
+    wdg2 = HardwareConfigWidget(mmcore=core)
+    qtbot.addWidget(wdg2)
+    assert wdg2.loadFile(cfg)
+    assert core.getXYStageDevice() == "XY"
+    assert core.getFocusDevice() == "Z"
+    assert not core.getAutoShutter()
+    assert wdg2._roles._combos["XYStage"].currentText() == "XY"
+    assert wdg2._roles._auto_shutter.currentText() == "Disabled"
+    assert not wdg2.isDirty()
+    core.unloadAllDevices()
+
+
+@_needs("PLUS-3 (the model saves an assigned port once)")
+def test_port_is_saved_once(wdg: HardwareConfigWidget, tmp_path: Path) -> None:
+    _add(wdg, PORT.adapter_name, PORT.name)
+    camera = wdg.model.get_device("Camera")
+    camera.properties.append(
+        _PortProperty("Camera", "Port", PORT.name, is_pre_init=True)
+    )
+    cfg = tmp_path / "port.cfg"
+    with patch.object(Microscope, "available_serial_devices", [PORT]):
+        assert wdg.saveTo(str(cfg))
+    assert cfg.read_text().count(f"Device,{PORT.name},") == 1
+
+
+def test_dirty_changed_is_emitted_once_per_change(
+    wdg: HardwareConfigWidget, tmp_path: Path
+) -> None:
+    changes: list[bool] = []
+    wdg.dirtyChanged.connect(changes.append)
+    wdg._on_remove_requested(wdg.model.get_device("Z1"))
+    wdg._on_remove_requested(wdg.model.get_device("Z"))
+    assert wdg.isDirty()
+    assert wdg.saveTo(str(tmp_path / "saved.cfg"))
+    assert wdg.saveTo(str(tmp_path / "saved.cfg"))
+    assert changes == [True, False]
+
+
+def test_buttons_can_be_hidden(wdg: HardwareConfigWidget) -> None:
+    wdg.show()
+    buttons = list(wdg._button_icons)
+    assert all(button.isVisible() for button in buttons)
+    wdg.setButtonsVisible(False)
+    assert not any(button.isVisible() for button in buttons)
+
+
+# ---------------------------- hooks ----------------------------
+
+
+class _Pane(AvailableDevicesPane):
+    def _row_values(self, dev: AvailableDevice) -> tuple[str, str, str]:
+        library, adapter, dev_type = super()._row_values(dev)
+        return f"{library}!", adapter, dev_type
+
+
+class _App(HardwareConfigWidget):
+    """A widget that records the calls to its hooks."""
+
+    def __init__(self, mmcore: CMMCorePlus) -> None:
+        self.calls: list[tuple] = []
+        super().__init__(mmcore=mmcore)
+
+    def _confirm_load(self, path: str) -> bool:
+        self.calls.append(("confirm_load", path))
+        return "refused" not in path
+
+    def _load_into_core(self, path: str) -> None:
+        self.calls.append(("load", path))
+        super()._load_into_core(path)
+
+    def _confirm_save(self, path: str) -> str | None:
+        self.calls.append(("confirm_save", path))
+        return None if "refused" in path else path.replace("old.cfg", "new.cfg")
+
+    def _write_config(self, path: str) -> None:
+        self.calls.append(("write", path))
+        if "broken" in path:
+            raise OSError("disk full")
+        super()._write_config(path)
+
+    def _list_available(self) -> list[AvailableDevice]:
+        self.calls.append(("list",))
+        return [*super()._list_available(), EXTRA]
+
+    def _initialize_device(self, dev: Device, *, reload: bool = False) -> None:
+        self.calls.append(("initialize", dev.name, reload))
+        super()._initialize_device(dev, reload=reload)
+
+    def _create_available_pane(self) -> AvailableDevicesPane:
+        return _Pane()
+
+
+EXTRA = AvailableDevice(
+    library="Extra", adapter_name="ExtraDev", device_type=DeviceType.Generic
+)
+
+
+@pytest.fixture
+def app(global_mmcore: CMMCorePlus, qtbot: QtBot) -> _App:
+    widget = _App(global_mmcore)
+    qtbot.addWidget(widget)
+    widget.calls.clear()
+    return widget
+
+
+def test_available_hooks(app: _App) -> None:
+    row = app._available._devices.index(EXTRA)
+    assert app._available._table.item(row, 0).text() == "Extra!"
+
+    extra = QWidget()
+    app._available_layout.addWidget(extra)
+    app.show()
+    assert extra.isVisible()
+    assert extra.mapTo(app, extra.rect().topLeft()).y() > app._available.geometry().y()
+
+
+def test_load_hooks(app: _App) -> None:
+    assert not app.loadFile("refused.cfg")
+    assert app.calls == [("confirm_load", "refused.cfg")]
+    app.calls.clear()
+    assert app.loadFile(TEST_CONFIG)
+    assert app.calls == [
+        ("confirm_load", TEST_CONFIG),
+        ("load", TEST_CONFIG),
+        ("list",),
+    ]
+
+
+def test_save_hooks(app: _App, tmp_path: Path, warning: Mock) -> None:
+    app._set_dirty(True)
+    refused, broken, old, new = (
+        str(tmp_path / f"{name}.cfg") for name in ("refused", "broken", "old", "new")
+    )
+    assert not app.saveTo(refused)
+    assert app.calls == [("confirm_save", refused)]
+    warning.assert_not_called()
+
+    assert not app.saveTo(broken)
+    assert "disk full" in warning.call_args.args[2]
+    assert app.isDirty()
+
+    app.calls.clear()
+    assert app.saveTo(old)
+    assert app.calls == [("confirm_save", old), ("write", new)]
+    assert (tmp_path / "new.cfg").is_file()
+    assert not (tmp_path / "old.cfg").exists()
+    assert app.model.config_file == new
+
+
+def test_initialize_hook(app: _App) -> None:
+    def initialized() -> list[tuple]:
+        calls = [call for call in app.calls if call[0] == "initialize"]
+        app.calls.clear()
+        return calls
+
+    _add(app, "DCam", "Cam2")
+    assert initialized() == [("initialize", "Cam2", True)]
+
+    prop = app.model.get_device("Cam2").get_property("MaximumExposureMs")
+    app._setup.propertyChanged.emit(prop, "5000")
+    assert initialized() == [("initialize", "Cam2", True)]
+
+    _rename(app, "Cam2", "Cam3")
+    assert initialized() == [("initialize", "Cam3", False)]
+
+    def select_first(dialog: PeripheralsDialog) -> int:
+        dialog._table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        return QDialog.DialogCode.Accepted
+
+    with patch.object(PeripheralsDialog, "exec", select_first):
+        app._add_peripherals(app.model.get_device("DHub"))
+    assert initialized() == [("initialize", app.model.devices[-1].name, False)]

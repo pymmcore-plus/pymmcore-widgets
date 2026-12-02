@@ -6,7 +6,8 @@
     "ObjectivesPixelConfigurationWidget",
     "ConfigurationWidget",
     "PresetsWidget",
-    "ConfigWizard"
+    "ConfigWizard",
+    "HardwareConfigWidget"
   ],
   "device_property_widgets": [
     "PropertyBrowser",

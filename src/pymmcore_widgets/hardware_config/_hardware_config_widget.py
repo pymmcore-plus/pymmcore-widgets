@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, Keyword
 from pymmcore_plus.model import Device, Microscope
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import QEvent, Qt, Signal
 from qtpy.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
     QMessageBox,
+    QPushButton,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -23,16 +27,19 @@ from ._panes import (
     AvailableDevicesPane,
     CoreRolesPane,
     InstalledDevicesPane,
+    set_button_icon,
     unique_label,
 )
 from ._peripherals import PeripheralsDialog
 from ._setup_pane import DeviceSetupPane
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from pymmcore_plus.model import AvailableDevice, Property
     from qtpy.QtGui import QResizeEvent, QShowEvent
+
+CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +54,43 @@ def _carry_on(action: str) -> Iterator[None]:
 
 
 class HardwareConfigWidget(QWidget):
-    """Edit the hardware loaded in the core.
+    """Edit the hardware loaded in the core, and save it as a configuration file.
 
-    Adding or removing a device, and changing a property, acts on the running core
-    right away: nothing restores the previous system.
+    It lists the devices of all the installed adapters, the ones loaded in the core
+    with the settings they need, and the default device for each Core role.
+
+    Adding, removing or renaming a device, and changing a property or a role, acts on
+    the running core right away. Only saving the file is deferred: nothing restores
+    the previous system.
+
+    Parameters
+    ----------
+    parent : QWidget | None
+        Optional parent widget. By default, None.
+    mmcore : CMMCorePlus | None
+        Optional [`pymmcore_plus.CMMCorePlus`][] micromanager core.
+        By default, None. If not specified, the widget will use the active
+        (or create a new)
+        [`CMMCorePlus.instance`][pymmcore_plus.core._mmcore_plus.CMMCorePlus.instance].
+
+    Attributes
+    ----------
+    dirtyChanged : Signal(bool)
+        Emitted when the configuration gets its first unsaved edit, and when it has
+        none left.
+    statusMessage : Signal(str)
+        Emitted with a short message after an edit, e.g. for a status bar.
+
+    Notes
+    -----
+    An application can subclass this widget and override `_confirm_load`,
+    `_load_into_core`, `_confirm_save`, `_write_config`, `_list_available`,
+    `_initialize_device` and `_create_available_pane`. The last one and
+    `_list_available` are called while the widget is being created. Widgets added to
+    `_available_layout` show below the available devices.
     """
 
+    dirtyChanged = Signal(bool)
     statusMessage = Signal(str)
 
     # relative widths of the panes
@@ -69,6 +107,11 @@ class HardwareConfigWidget(QWidget):
         # serial device backing the "Port" of the pending one
         self._pending_port: Device | None = None
         self._selected_available: AvailableDevice | None = None
+        # not Microscope.is_dirty(), which is True even right after mark_clean()
+        self._dirty = False
+        # whether a configuration is being loaded or reset by this widget, which
+        # then ignores the event that is emitted for it
+        self._loading = False
         self._split_seeded = False
 
         self._available = self._create_available_pane()
@@ -95,7 +138,25 @@ class HardwareConfigWidget(QWidget):
         for i, stretch in enumerate(self._SPLIT):
             self._splitter.setStretchFactor(i, stretch)
 
+        self._buttons = QWidget()
+        buttons_layout = QHBoxLayout(self._buttons)
+        buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self._button_icons: dict[QPushButton, str] = {}
+        for text, icon, slot in (
+            ("New", "material-symbols:add-box-outline-rounded", self.newConfig),
+            ("Load…", "material-symbols:upload-rounded", self.loadConfig),
+            ("Save…", "material-symbols:save-outline-rounded", self.saveConfig),
+        ):
+            button = QPushButton(text)
+            button.setProperty("variant", "primary")
+            button.clicked.connect(slot)
+            buttons_layout.addWidget(button)
+            self._button_icons[button] = icon
+        buttons_layout.addStretch()
+        self._update_icons()
+
         layout = QVBoxLayout(self)
+        layout.addWidget(self._buttons)
         layout.addWidget(self._splitter, 1)
 
         self._available.deviceSelected.connect(self._on_available_selected)
@@ -127,11 +188,155 @@ class HardwareConfigWidget(QWidget):
         """The configuration being edited."""
         return self._model
 
+    def isDirty(self) -> bool:
+        """Whether the configuration has unsaved edits."""
+        return self._dirty
+
     def reloadModel(self) -> None:
         """Rebuild the configuration from the current state of the core."""
         self._reload("Scanning device adapters…")
 
+    def newConfig(self) -> None:
+        """Start from an empty configuration, asking before discarding edits."""
+        if self._confirm_discard("Start a new configuration?"):
+            self.resetConfig()
+
+    def loadConfig(self) -> None:
+        """Ask for a configuration file and load it."""
+        if not self._confirm_discard("Load a different configuration?"):
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load hardware configuration", "", CFG_FILTER
+        )
+        if path:
+            try:
+                self.loadFile(path)
+            except Exception as e:
+                self._warn(f"Failed to load {path}:\n\n{e}")
+
+    def loadFile(self, path: str) -> bool:
+        """Load the configuration file `path` into the core.
+
+        Unsaved edits are discarded without asking. Returns False if the load was
+        refused, and raises an exception if it failed.
+        """
+        if not self._confirm_load(path):
+            return False
+        self._cancel_add()
+        self._loading = True
+        try:
+            with busy(self._overlay, f"Loading {Path(path).name}…"):
+                self._load_into_core(path)
+                self._read_core(path)
+        finally:
+            self._loading = False
+        return True
+
+    def promptSavePath(self) -> str:
+        """Ask where to save, returning "" if the dialog was dismissed."""
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save hardware configuration",
+            self._model.config_file or "MMConfig.cfg",
+            CFG_FILTER,
+        )
+        return str(path)
+
+    def saveConfig(self) -> bool:
+        """Ask where to save the configuration and save it.
+
+        Returns False if it was not saved.
+        """
+        path = self.promptSavePath()
+        return bool(path) and self.saveTo(path)
+
+    def saveTo(self, path: str) -> bool:
+        """Save the configuration to `path`, with the core's groups and pixel sizes.
+
+        Returns False, after telling the user why, if it was not saved.
+        """
+        if (target := self._confirm_save(path)) is None:
+            return False
+        # edited on the core, here (the Core device) or elsewhere
+        with _carry_on("read config groups from the core"):
+            self._model.update_config_groups_from_core(self._core)
+        with _carry_on("read pixel sizes from the core"):
+            self._model.update_pixel_sizes_from_core(self._core)
+        with _carry_on("read the Core device"):
+            self._model.core_device.update_from_core(self._core)
+        try:
+            self._write_config(target)
+        except Exception as e:
+            self._warn(f"Failed to save {target}:\n\n{e}")
+            return False
+        self._model.config_file = target
+        self._set_dirty(False)
+        self.statusMessage.emit(f"Saved {Path(target).name}")
+        return True
+
+    def resetConfig(
+        self,
+        message: str = "Starting a new configuration…",
+        *,
+        before_scan: Callable[[], None] | None = None,
+    ) -> None:
+        """Unload everything and start from an empty configuration, without asking.
+
+        Parameters
+        ----------
+        message : str
+            Message to show meanwhile.
+        before_scan : Callable[[], None] | None
+            Called once everything is unloaded and before listing the available
+            devices, e.g. to change where the core looks for device adapters.
+        """
+        core = self._core
+        self._cancel_add()
+        self._loading = True
+        try:
+            with busy(self._overlay, message):
+                with _carry_on("unload all devices"):
+                    core.unloadAllDevices()
+                # these don't go with the devices
+                for group in core.getAvailableConfigGroups():
+                    with _carry_on(f"delete config group {group!r}"):
+                        core.deleteConfigGroup(group)
+                for pixel_config in core.getAvailablePixelSizeConfigs():
+                    with _carry_on(f"delete pixel size config {pixel_config!r}"):
+                        core.deletePixelSizeConfig(pixel_config)
+                with _carry_on("reset auto shutter"):
+                    core.setAutoShutter(True)
+                self._model = Microscope()
+                if before_scan is not None:
+                    before_scan()
+                self._refresh_all()
+            self._set_dirty(False)
+            core.events.systemConfigurationLoaded.emit()
+        finally:
+            self._loading = False
+
+    def setButtonsVisible(self, visible: bool) -> None:
+        """Show or hide the row with the New, Load… and Save… buttons."""
+        self._buttons.setVisible(visible)
+
     # --------------------- Hooks for subclasses ---------------------
+
+    def _confirm_load(self, path: str) -> bool:
+        """Return whether to load the configuration file `path`."""
+        return True
+
+    def _load_into_core(self, path: str) -> None:
+        """Load the configuration file `path` into the core."""
+        # not through the model, whose parser doesn't apply System/Startup and roles
+        self._core.loadSystemConfiguration(path)
+
+    def _confirm_save(self, path: str) -> str | None:
+        """Return the path to save to instead of `path`, or None not to save."""
+        return path
+
+    def _write_config(self, path: str) -> None:
+        """Write the model to `path`. An exception is reported as a failed save."""
+        self._model.save(path)
 
     def _list_available(self) -> list[AvailableDevice]:
         """Return the devices that can be added."""
@@ -163,6 +368,18 @@ class HardwareConfigWidget(QWidget):
             total = sum(self._SPLIT)
             self._splitter.setSizes([width * part // total for part in self._SPLIT])
 
+    def changeEvent(self, a0: QEvent | None) -> None:
+        super().changeEvent(a0)
+        if a0 is not None and a0.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self._update_icons()
+
+    def _update_icons(self) -> None:
+        for button, icon in self._button_icons.items():
+            set_button_icon(button, icon, self.palette())
+
     # ------------------------- Core events -------------------------
 
     def _disconnect(self) -> None:
@@ -171,7 +388,8 @@ class HardwareConfigWidget(QWidget):
         events.propertyChanged.disconnect(self._on_core_property_changed)
 
     def _on_system_config_loaded(self) -> None:
-        self._reload("Loading configuration…")
+        if not self._loading:
+            self._reload("Loading configuration…")
 
     def _on_core_property_changed(self, device: str, prop: str, _value: str) -> None:
         if device == Keyword.CoreDevice and prop in self._roles.ROLES:
@@ -192,6 +410,7 @@ class HardwareConfigWidget(QWidget):
         model.update_from_core(self._core, exclude=("available_devices",))
         self._model = model
         self._refresh_all()
+        self._set_dirty(False)
 
     def _refresh_all(self) -> None:
         self._refresh_devices()
@@ -204,6 +423,11 @@ class HardwareConfigWidget(QWidget):
 
     def _refresh_available(self) -> None:
         self._available.set_devices(self._list_available())
+
+    def _set_dirty(self, dirty: bool) -> None:
+        if dirty != self._dirty:
+            self._dirty = dirty
+            self.dirtyChanged.emit(dirty)
 
     # ------------------------- Selection -------------------------
 
@@ -354,6 +578,7 @@ class HardwareConfigWidget(QWidget):
 
         self._model.devices.append(dev)
         self._pending = None
+        self._set_dirty(True)
         # before offering the peripherals, which a new hub makes available
         self._refresh_devices()
         self._sync_roles()
@@ -383,6 +608,7 @@ class HardwareConfigWidget(QWidget):
                     child.unload(self._core)
                 continue
             self._model.devices.append(child)
+            self._set_dirty(True)
 
         self._refresh_devices()
         self._sync_roles()
@@ -412,6 +638,7 @@ class HardwareConfigWidget(QWidget):
             self._model.devices = [d for d in self._model.devices if d is not victim]
             with _carry_on(f"unload {victim.name!r}"):
                 victim.unload(self._core)
+        self._set_dirty(True)
         self._refresh_devices()
         self._sync_roles()
         self._setup.show_empty()
@@ -438,6 +665,7 @@ class HardwareConfigWidget(QWidget):
 
     def _on_property_changed(self, prop: Property, value: str) -> None:
         prop.value = value
+        self._set_dirty(True)
         if self._pending is not None:
             return  # applied when the pending device is initialized
 
@@ -490,6 +718,7 @@ class HardwareConfigWidget(QWidget):
             if other.port == old_name:
                 other.port = new_name
 
+        self._set_dirty(True)
         self._installed.set_devices(self._model.devices)
         self._sync_roles()
         self._show_installed(dev)
@@ -497,6 +726,7 @@ class HardwareConfigWidget(QWidget):
 
     def _on_delay_changed(self, dev: Device, delay_ms: float) -> None:
         self._set_delay(dev, delay_ms)
+        self._set_dirty(True)
 
     def _on_state_label_changed(self, dev: Device, state: int, label: str) -> None:
         """Rename one position of a state device (filter wheel, turret, ...)."""
@@ -510,6 +740,7 @@ class HardwareConfigWidget(QWidget):
             self._show_installed(dev)
             return
         dev.set_label(state, label)
+        self._set_dirty(True)
         self.statusMessage.emit(f"Renamed state {state} of {dev.name} to {label!r}")
 
     def _on_focus_direction_changed(
@@ -523,6 +754,7 @@ class HardwareConfigWidget(QWidget):
             self._show_installed(dev)
             return
         dev.focus_direction = direction
+        self._set_dirty(True)
         self.statusMessage.emit(
             f"Set the focus direction of {dev.name} to {direction.name}"
         )
@@ -566,6 +798,7 @@ class HardwareConfigWidget(QWidget):
             self._warn(f"Failed to set {role}:\n\n{e}")
             self._refresh_roles()
             return
+        self._set_dirty(True)
         if role == self._roles.AUTO_SHUTTER:
             state = "Enabled" if label == "1" else "Disabled"
             self.statusMessage.emit(f"{state} Auto Shutter")
@@ -576,3 +809,15 @@ class HardwareConfigWidget(QWidget):
 
     def _warn(self, message: str) -> None:
         QMessageBox.warning(self, "Hardware Setup", message)
+
+    def _confirm_discard(self, question: str) -> bool:
+        """Ask before throwing away unsaved edits."""
+        if not self._dirty:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            f"The configuration has unsaved changes.\n\n{question}",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+        )
+        return bool(reply == QMessageBox.StandardButton.Discard)
