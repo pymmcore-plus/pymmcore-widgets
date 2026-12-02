@@ -154,11 +154,12 @@ class HardwareConfigWidget(QWidget):
             self._button_icons[button] = icon
         buttons_row.addStretch()
         buttons_layout = QVBoxLayout(self._buttons)
-        buttons_layout.setContentsMargins(0, 0, 0, 0)
         buttons_layout.addLayout(buttons_row)
         buttons_layout.addWidget(SeparatorWidget())
 
         layout = QVBoxLayout(self)
+        left, _, right, bottom = layout.getContentsMargins()
+        layout.setContentsMargins(left, 0, right, bottom)
         layout.setSpacing(0)
         layout.addWidget(self._buttons)
         layout.addWidget(self._splitter, 1)
@@ -390,8 +391,7 @@ class HardwareConfigWidget(QWidget):
         # the layout spacing and margin of some styles are much larger
         spacing = self.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
         self._buttons.layout().setSpacing(spacing)
-        left, _, right, bottom = self.layout().getContentsMargins()
-        self.layout().setContentsMargins(left, spacing, right, bottom)
+        self._buttons.layout().setContentsMargins(0, spacing, 0, 0)
         for splitter in (self._splitter, self._details):
             splitter.setHandleWidth(2 * spacing + 1)
         # in the panes rather than above them, so that the lines meet

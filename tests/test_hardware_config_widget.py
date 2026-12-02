@@ -228,7 +228,7 @@ def test_spacing_follows_the_style(wdg: HardwareConfigWidget) -> None:
     style.setParent(wdg)
     wdg.setStyle(style)
     assert wdg._buttons.layout().spacing() == 17
-    assert wdg.layout().contentsMargins().top() == 17
+    assert wdg._buttons.layout().contentsMargins().top() == 17
     assert wdg._splitter.handleWidth() == wdg._details.handleWidth() == 35
 
 
