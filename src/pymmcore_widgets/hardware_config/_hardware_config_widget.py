@@ -6,7 +6,7 @@ import logging
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
-from pymmcore_plus import CMMCorePlus, Keyword
+from pymmcore_plus import CMMCorePlus, DeviceType, Keyword
 from pymmcore_plus.model import Device, Microscope
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
@@ -24,6 +24,7 @@ from ._panes import (
     InstalledDevicesPane,
     unique_label,
 )
+from ._peripherals import PeripheralsDialog
 from ._setup_pane import DeviceSetupPane
 
 if TYPE_CHECKING:
@@ -62,6 +63,8 @@ class HardwareConfigWidget(QWidget):
         self._model = Microscope()
         # device loaded into core but not yet initialized/committed to the model
         self._pending: Device | None = None
+        # serial device backing the "Port" of the pending one
+        self._pending_port: Device | None = None
         self._selected_available: AvailableDevice | None = None
         self._split_seeded = False
 
@@ -96,7 +99,9 @@ class HardwareConfigWidget(QWidget):
         self._setup.addRequested.connect(self._begin_add)
         self._setup.addConfirmed.connect(self._finish_add)
         self._setup.addCancelled.connect(self._cancel_add)
+        self._setup.peripheralsRequested.connect(self._add_peripherals)
         self._setup.propertyChanged.connect(self._on_property_changed)
+        self._setup.portSelected.connect(self._on_port_selected)
 
         events = self._core.events
         events.systemConfigurationLoaded.connect(self._on_system_config_loaded)
@@ -211,7 +216,8 @@ class HardwareConfigWidget(QWidget):
         self._setup.show_available(dev, label)
 
     def _show_installed(self, dev: Device) -> None:
-        self._setup.show_installed(dev)
+        port = self._device(dev.port) if dev.port else None
+        self._setup.show_installed(dev, port)
 
     def _taken_labels(self) -> set[str]:
         return {*(d.name for d in self._model.devices), *self._core.getLoadedDevices()}
@@ -253,14 +259,74 @@ class HardwareConfigWidget(QWidget):
 
         self._pending = dev
         if any(p.is_pre_init for p in dev.properties):
-            self._setup.show_pending(dev)
+            self._show_pending(dev)
         else:
             self._finish_add()
+
+    def _show_pending(self, dev: Device) -> None:
+        serial_devices = list(self._model.available_serial_devices)
+        self._setup.show_pending(dev, serial_devices, self._pending_port)
+
+    def _on_port_selected(self, name: str, library: str) -> None:
+        """Load the chosen serial device so its settings can be configured.
+
+        MMCore only accepts a *loaded* serial device as a "Port" value, so the
+        port is loaded up front and initialized before the device that uses it.
+        """
+        if (dev := self._pending) is None:
+            return
+        self._unload_pending_port()
+
+        if name and library:
+            # another device may already be using it
+            if (port := self._device(name)) is None:
+                port = Device(
+                    name=name,
+                    library=library,
+                    adapter_name=name,
+                    device_type=DeviceType.Serial,
+                )
+            try:
+                if name not in self._core.getLoadedDevices():
+                    port.load(self._core)
+                port.update_from_core(self._core)
+                self._pending_port = port
+            except Exception as e:
+                self._warn(f"Failed to open port {name!r}:\n\n{e}")
+
+        dev.port = name
+        self._show_pending(dev)
+
+    def _unload_pending_port(self) -> None:
+        """Drop a provisionally-loaded port device."""
+        port, self._pending_port = self._pending_port, None
+        if port is not None and self._device(port.name) is None:
+            with _carry_on(f"unload {port.name!r}"):
+                port.unload(self._core)
+
+    def _add_pending_port(self, port: Device) -> None:
+        """Configure the `port` of the pending device and add it, if it's new."""
+        for prop in port.properties:
+            if not prop.is_read_only:
+                prop.apply_to_core(self._core, then_update=False)
+        if self._device(port.name) is None:
+            self._core.initializeDevice(port.name)
+            port.initialized = True
+            self._model.devices.append(port)
 
     def _finish_add(self) -> None:
         """Initialize the pending device and commit it to the model."""
         if (dev := self._pending) is None:
             return
+        # before the device that uses it, which could otherwise fail or hang
+        if (port := self._pending_port) is not None:
+            try:
+                self._add_pending_port(port)
+            except Exception as e:
+                self._warn(f"Failed to initialize port {port.name!r}:\n\n{e}")
+                return
+            self._pending_port = None
+
         try:
             # reload first: a previous failed attempt can leave the device
             # half-initialized in the core
@@ -271,15 +337,48 @@ class HardwareConfigWidget(QWidget):
 
         self._model.devices.append(dev)
         self._pending = None
+        # before offering the peripherals, which a new hub makes available
         self._refresh_devices()
         self._sync_roles()
+        if dev.device_type is DeviceType.Hub:
+            self._add_peripherals(dev)
         self._show_installed(dev)
+
+    def _add_peripherals(self, hub: Device) -> None:
+        """Offer to add the hub's remaining peripherals."""
+        dlg = PeripheralsDialog(hub, self._model, self)
+        if not dlg.has_peripherals():
+            self._warn(f"There are no available peripheral devices for {hub.name!r}.")
+            return
+        if not dlg.exec():
+            return
+
+        failures: dict[str, str] = {}
+        for child in dlg.selected_peripherals():
+            try:
+                child.load(self._core)
+                # sets the parent, before initializing
+                child.apply_to_core(self._core)
+                self._initialize_device(child)
+            except Exception as e:
+                failures[child.name] = str(e)
+                with _carry_on(f"unload {child.name!r}"):
+                    child.unload(self._core)
+                continue
+            self._model.devices.append(child)
+
+        self._refresh_devices()
+        self._sync_roles()
+        if failures:
+            listing = "\n".join(f"  • {n}: {m}" for n, m in failures.items())
+            self._warn(f"Some peripherals could not be added:\n\n{listing}")
 
     def _cancel_add(self) -> None:
         """Unload the pending device, if any."""
         if (dev := self._pending) is None:
             return
         self._pending = None
+        self._unload_pending_port()
         with _carry_on(f"unload {dev.name!r}"):
             dev.unload(self._core)
         if self._selected_available is not None:
@@ -290,9 +389,12 @@ class HardwareConfigWidget(QWidget):
     # ------------------------- Removing -------------------------
 
     def _on_remove_requested(self, dev: Device) -> None:
-        self._model.devices = [d for d in self._model.devices if d is not dev]
-        with _carry_on(f"unload {dev.name!r}"):
-            dev.unload(self._core)
+        # removing a hub orphans its peripherals, so drop them too
+        doomed = [d for d in self._model.devices if d.parent_label == dev.name]
+        for victim in (dev, *doomed):
+            self._model.devices = [d for d in self._model.devices if d is not victim]
+            with _carry_on(f"unload {victim.name!r}"):
+                victim.unload(self._core)
         self._refresh_devices()
         self._sync_roles()
         self._setup.show_empty()

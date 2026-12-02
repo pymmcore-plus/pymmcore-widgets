@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from pymmcore_plus import PropertyType
+from pymmcore_plus import DeviceType, Keyword, PropertyType
 from qtpy.QtCore import QEvent, Qt, Signal
 from qtpy.QtWidgets import (
     QComboBox,
@@ -77,7 +77,9 @@ class DeviceSetupPane(QWidget):
     addRequested = Signal(str)  # label typed by the user
     addConfirmed = Signal()  # pre-init configured, finish adding
     addCancelled = Signal()
+    peripheralsRequested = Signal(object)  # installed hub
     propertyChanged = Signal(object, str)  # (Property, new value)
+    portSelected = Signal(str, str)  # (serial adapter name, library)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -128,12 +130,25 @@ class DeviceSetupPane(QWidget):
         self._body_layout.addStretch()
         self._add_button("Add Device", _emit_add)
 
-    def show_pending(self, dev: Device) -> None:
-        """Device loaded but not yet initialized: configure its pre-init properties."""
+    def show_pending(
+        self,
+        dev: Device,
+        serial_devices: Sequence[Device] = (),
+        port_device: Device | None = None,
+    ) -> None:
+        """Device loaded but not yet initialized: configure its pre-init properties.
+
+        If the device declares a "Port" property, `serial_devices` populates the
+        port chooser and `port_device` (once loaded) contributes its own serial
+        settings.
+        """
         self._reset(dev.name)
         self._add_info(dev)
         self._add_section("Setup properties")
-        self._add_properties([p for p in dev.properties if p.is_pre_init])
+        self._add_properties(
+            [p for p in dev.properties if p.is_pre_init], serial_devices
+        )
+        self._add_port_properties(port_device)
 
         row = QHBoxLayout()
         cancel = QPushButton("Cancel")
@@ -148,8 +163,11 @@ class DeviceSetupPane(QWidget):
         self._body_layout.addStretch()
         self._body_layout.addLayout(row)
 
-    def show_installed(self, dev: Device) -> None:
-        """An installed device is selected: show its setup properties."""
+    def show_installed(self, dev: Device, port_device: Device | None = None) -> None:
+        """An installed device is selected: show the settings it is set up with.
+
+        Those are not the runtime properties shown by a property browser.
+        """
         self._reset(dev.name)
         self._add_info(dev)
         self._add_description(dev.description)
@@ -162,7 +180,13 @@ class DeviceSetupPane(QWidget):
             none_lbl.setEnabled(False)
             self._body_layout.addWidget(none_lbl)
 
+        self._add_port_properties(port_device)
+
         self._body_layout.addStretch()
+        if dev.device_type is DeviceType.Hub:
+            self._add_button(
+                "Peripherals…", lambda: self.peripheralsRequested.emit(dev)
+            )
 
     # ── building blocks ───────────────────────────────────────────
 
@@ -225,14 +249,48 @@ class DeviceSetupPane(QWidget):
         desc.setEnabled(False)
         self._body_layout.addWidget(desc)
 
-    def _add_properties(self, props: Sequence[Property]) -> None:
+    def _add_properties(
+        self, props: Sequence[Property], serial_devices: Sequence[Device] = ()
+    ) -> None:
         form = self._add_form()
         for prop in props:
+            editor: QWidget
+            if prop.name == Keyword.Port and serial_devices:
+                editor = self._port_chooser(prop, serial_devices)
+            else:
 
-            def _on_change(value: str, p: Property = prop) -> None:
-                self.propertyChanged.emit(p, value)
+                def _on_change(value: str, p: Property = prop) -> None:
+                    self.propertyChanged.emit(p, value)
 
-            form.addRow(f"{prop.name}:", _editor_for(prop, _on_change))
+                editor = _editor_for(prop, _on_change)
+            form.addRow(f"{prop.name}:", editor)
+
+    def _add_port_properties(self, port: Device | None) -> None:
+        """Add the settings of the serial `port` a device is connected to, if any."""
+        if port is not None:
+            self._add_section(f"Serial port — {port.name}")
+            self._add_properties([p for p in port.properties if not p.is_read_only])
+
+    def _port_chooser(
+        self, prop: Property, serial_devices: Sequence[Device]
+    ) -> QComboBox:
+        """Combo of available serial devices.
+
+        MMCore only offers *loaded* serial devices as allowed values for "Port",
+        so the choices come from the model's available devices instead.
+        """
+        combo = QComboBox()
+        combo.addItem("", "")
+        for dev in serial_devices:
+            combo.addItem(dev.adapter_name, dev.library)
+        if prop.value:
+            combo.setCurrentText(str(prop.value))
+        combo.currentIndexChanged.connect(
+            lambda _: self.portSelected.emit(
+                combo.currentText(), combo.currentData() or ""
+            )
+        )
+        return combo
 
 
 def _clear_layout(layout: QLayout) -> None:

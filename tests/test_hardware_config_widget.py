@@ -5,10 +5,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 from pymmcore_plus import CMMCorePlus, DeviceType
-from pymmcore_plus.model import Device
-from qtpy.QtCore import QCoreApplication, QEvent, QSize
+from pymmcore_plus.model import Device, Microscope, Property
+from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QLabel,
     QMessageBox,
     QPushButton,
     QWidget,
@@ -17,11 +20,17 @@ from qtpy.QtWidgets import (
 from pymmcore_widgets import HardwareConfigWidget
 from pymmcore_widgets._util import combo_box_height
 from pymmcore_widgets.hardware_config._panes import unique_label
+from pymmcore_widgets.hardware_config._peripherals import PeripheralsDialog
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pytestqt.qtbot import QtBot
+
+
+def _needs(pr: str) -> pytest.MarkDecorator:
+    """Mark a test that needs a pymmcore-plus fix that may not be released yet."""
+    return pytest.mark.xfail(strict=False, reason=f"needs pymmcore-plus {pr}")
 
 
 @pytest.fixture
@@ -76,6 +85,11 @@ def _select_installed(wdg: HardwareConfigWidget, label: str) -> None:
 
 def _button(wdg: QWidget, text: str) -> QPushButton:
     return next(b for b in wdg.findChildren(QPushButton) if b.text() == text)
+
+
+def _delete_old_widgets() -> None:
+    """Delete what the setup pane showed before."""
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
 
 
 def _visible_rows(wdg: HardwareConfigWidget) -> list[tuple[str, str]]:
@@ -368,3 +382,217 @@ def test_deleted_widget_ignores_the_core(
     global_mmcore.events.systemConfigurationLoaded.emit()
     QCoreApplication.processEvents()
     reload.assert_not_called()
+
+
+# ---------------------------- hubs ----------------------------
+
+
+@pytest.mark.parametrize("label", ["DHub", "Camera"])
+def test_hub_offers_its_peripherals(wdg: HardwareConfigWidget, label: str) -> None:
+    _select_installed(wdg, label)
+    button = wdg._setup._add_btn
+    if label == "DHub":
+        # where the button to add a device is
+        assert button.text() == "Peripherals…"
+        layout = wdg._setup._body_layout
+        assert layout.itemAt(layout.count() - 1).widget() is button
+    else:
+        assert button is None
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_add_peripherals(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot, accept: bool
+) -> None:
+    wdg._on_remove_requested(wdg.model.get_device("Camera"))
+    _select_installed(wdg, "DHub")
+    before = set(_installed_labels(wdg))
+
+    def choose_camera(dialog: PeripheralsDialog) -> int:
+        table = dialog._table
+        adapters = [table.item(row, 1).text() for row in range(table.rowCount())]
+        assert "DStage" not in adapters  # already installed on this hub
+        item = table.item(adapters.index("DCam"), 0)
+        item.setText("AddedCamera")
+        item.setCheckState(Qt.CheckState.Checked)
+        assert dialog._select_all.checkState() == Qt.CheckState.PartiallyChecked
+        return QDialog.DialogCode.Accepted if accept else QDialog.DialogCode.Rejected
+
+    with patch.object(PeripheralsDialog, "exec", choose_camera):
+        wdg._setup._add_btn.click()
+
+    expected = before | {"AddedCamera"} if accept else before
+    assert set(_installed_labels(wdg)) == expected
+    assert set(global_mmcore.getLoadedDevices()) - {"Core"} == expected
+    if accept:
+        assert global_mmcore.getParentLabel("AddedCamera") == "DHub"
+        assert global_mmcore.getCameraDevice() == "AddedCamera"
+        assert wdg.model.get_device("AddedCamera").initialized
+
+
+def test_peripherals_select_all(wdg: HardwareConfigWidget, qtbot: QtBot) -> None:
+    dialog = PeripheralsDialog(wdg.model.get_device("DHub"), wdg.model)
+    qtbot.addWidget(dialog)
+    table = dialog._table
+    assert table.verticalHeader().isHidden()
+    assert table.rowHeight(0) == combo_box_height(table) + 1  # the grid line
+    labels = [table.item(row, 0).text() for row in range(table.rowCount())]
+    assert not set(labels) & set(_installed_labels(wdg))
+
+    dialog._select_all.click()
+    assert [d.name for d in dialog.selected_peripherals()] == labels
+    assert all(d.parent_label == "DHub" for d in dialog.selected_peripherals())
+    dialog._select_all.click()
+    assert not list(dialog.selected_peripherals())
+
+
+def test_failed_peripherals_are_listed(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    before = _installed_labels(wdg)
+
+    def select_all(dialog: PeripheralsDialog) -> int:
+        dialog._select_all.click()
+        return QDialog.DialogCode.Accepted
+
+    with (
+        patch.object(PeripheralsDialog, "exec", select_all),
+        patch.object(wdg, "_initialize_device", side_effect=RuntimeError("no")),
+    ):
+        wdg._add_peripherals(wdg.model.get_device("DHub"))
+    assert "could not be added" in warning.call_args.args[2]
+    assert _installed_labels(wdg) == before
+    assert set(global_mmcore.getLoadedDevices()) - {"Core"} == set(before)
+
+
+def test_hub_without_peripherals(wdg: HardwareConfigWidget, warning: Mock) -> None:
+    with patch.object(Device, "available_peripherals", return_value=[]):
+        wdg._add_peripherals(wdg.model.get_device("DHub"))
+    warning.assert_called_once()
+
+
+def test_added_hub_offers_its_peripherals(wdg: HardwareConfigWidget) -> None:
+    with patch.object(PeripheralsDialog, "exec", return_value=0) as exec_:
+        _add(wdg, "DHub", "DHub-2")
+    exec_.assert_called_once()
+
+
+@_needs("PLUS-4 (peripherals are linked by hub label)")
+def test_hub_with_any_label_has_peripherals(wdg: HardwareConfigWidget) -> None:
+    wdg._on_remove_requested(wdg.model.get_device("DHub"))
+    with patch.object(PeripheralsDialog, "exec", return_value=0) as exec_:
+        _add(wdg, "DHub", "MyHub")
+    exec_.assert_called_once()
+
+
+def test_removing_a_hub_removes_its_peripherals(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    wdg._on_remove_requested(wdg.model.get_device("DHub"))
+    remaining = set(global_mmcore.getLoadedDevices())
+    assert not remaining & {"DHub", "Camera", "XY", "Z"}
+    assert {"DHub1", "Z1"} <= remaining
+
+
+# ---------------------------- serial ports ----------------------------
+
+
+class _PortProperty(Property):
+    """The "Port" of a demo device, which the core knows nothing about."""
+
+    def apply_to_core(self, *args: object, **kwargs: object) -> None:
+        pass
+
+
+# any device can play the port, as far as the core is concerned
+PORT = Device(
+    name="DShutter",
+    library="DemoCamera",
+    adapter_name="DShutter",
+    device_type=DeviceType.Serial,
+)
+
+
+@pytest.fixture
+def with_port(wdg: HardwareConfigWidget) -> Iterator[HardwareConfigWidget]:
+    """A widget with an available port, and a pending device with a "Port"."""
+    with patch.object(Microscope, "available_serial_devices", [PORT]):
+        dev = _begin_add_dcam(wdg)
+        dev.properties.append(_PortProperty(dev.name, "Port", "", is_pre_init=True))
+        wdg._show_pending(dev)
+        yield wdg
+
+
+def _choose_port(wdg: HardwareConfigWidget, name: str) -> None:
+    _delete_old_widgets()
+    combo = next(
+        combo
+        for combo in wdg._setup.findChildren(QComboBox)
+        if combo.findText(PORT.name) >= 0
+    )
+    combo.setCurrentText(name)
+    _delete_old_widgets()
+
+
+def test_port_is_initialized_before_its_device(
+    with_port: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    wdg = with_port
+    _choose_port(wdg, PORT.name)
+    assert wdg._pending.port == PORT.name
+    labels = [label.text() for label in wdg._setup.findChildren(QLabel)]
+    assert f"Serial port — {PORT.name}" in labels
+
+    initialize = global_mmcore.initializeDevice
+    with patch.object(global_mmcore, "initializeDevice", wraps=initialize) as mock:
+        _button(wdg._setup, "Finish").click()
+    assert [call.args[0] for call in mock.call_args_list] == [PORT.name, "DCam"]
+    assert {PORT.name, "DCam"} <= set(_installed_labels(wdg))
+
+
+@pytest.mark.parametrize("action", ["cancel", "other port"])
+def test_unused_port_is_unloaded(
+    with_port: HardwareConfigWidget, global_mmcore: CMMCorePlus, action: str
+) -> None:
+    _choose_port(with_port, PORT.name)
+    assert PORT.name in global_mmcore.getLoadedDevices()
+    if action == "cancel":
+        with_port._cancel_add()
+    else:
+        _choose_port(with_port, "")
+    assert PORT.name not in global_mmcore.getLoadedDevices()
+
+
+def test_port_in_use_can_be_shared(
+    with_port: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    wdg = with_port
+    _choose_port(wdg, PORT.name)
+    wdg._finish_add()
+
+    for confirm in (False, True):
+        dev = _begin_add_dcam(wdg)
+        dev.properties.append(_PortProperty(dev.name, "Port", "", is_pre_init=True))
+        wdg._show_pending(dev)
+        _choose_port(wdg, PORT.name)
+        if confirm:
+            wdg._finish_add()
+            assert dev.name in _installed_labels(wdg)
+        else:
+            wdg._cancel_add()
+        assert _installed_labels(wdg).count(PORT.name) == 1
+        assert PORT.name in global_mmcore.getLoadedDevices()
+    warning.assert_not_called()
+
+
+def test_failed_ports(with_port: HardwareConfigWidget, warning: Mock) -> None:
+    wdg = with_port
+    wdg._on_port_selected("NoSuchPort", PORT.library)
+    assert "Failed to open port" in warning.call_args.args[2]
+    assert wdg._pending_port is None
+
+    _choose_port(wdg, PORT.name)
+    with patch.object(wdg, "_add_pending_port", side_effect=RuntimeError("no")):
+        wdg._finish_add()
+    assert "Failed to initialize port" in warning.call_args.args[2]
+    assert wdg._pending is not None
