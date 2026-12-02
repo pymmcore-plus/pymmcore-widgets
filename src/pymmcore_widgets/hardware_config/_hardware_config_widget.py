@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from qtpy.QtGui import QResizeEvent, QShowEvent
 
 CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
+_SPACING = 6  # around the buttons and the line below them
 
 logger = logging.getLogger(__name__)
 
@@ -155,11 +156,16 @@ class HardwareConfigWidget(QWidget):
         buttons_row.addStretch()
         buttons_layout = QVBoxLayout(self._buttons)
         buttons_layout.setContentsMargins(0, 0, 0, 0)
+        buttons_layout.setSpacing(_SPACING)
         buttons_layout.addLayout(buttons_row)
         buttons_layout.addWidget(SeparatorWidget())
         self._update_icons()
 
         layout = QVBoxLayout(self)
+        # some styles would leave a lot of space around the buttons
+        left, _, right, bottom = layout.getContentsMargins()
+        layout.setContentsMargins(left, _SPACING, right, bottom)
+        layout.setSpacing(_SPACING)
         layout.addWidget(self._buttons)
         layout.addWidget(self._splitter, 1)
 
