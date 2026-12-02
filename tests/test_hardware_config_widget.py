@@ -161,6 +161,7 @@ def test_tables_are_aligned_and_filter_stays_usable(
     wdg: HardwareConfigWidget, qtbot: QtBot
 ) -> None:
     wdg.resize(1800, 800)
+    wdg.setMinimumWidth(1800)  # also on a smaller screen
     wdg.show()
     qtbot.waitExposed(wdg)
 
