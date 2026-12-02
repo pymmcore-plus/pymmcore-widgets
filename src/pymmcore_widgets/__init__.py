@@ -28,6 +28,7 @@ __all__ = [
     "GridPlanWidget",
     "GroupPresetTableWidget",
     "HCSWizard",
+    "HardwareConfigWidget",
     "ImagePreview",
     "InstallWidget",
     "LiveButton",
@@ -75,6 +76,7 @@ from .control import (
     StageWidget,
 )
 from .device_properties import PropertiesWidget, PropertyBrowser, PropertyWidget
+from .hardware_config import HardwareConfigWidget
 from .hcs import HCSWizard
 from .hcwizard import ConfigWizard
 from .mda import MDAWidget
