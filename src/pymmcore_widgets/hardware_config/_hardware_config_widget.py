@@ -422,8 +422,10 @@ class HardwareConfigWidget(QWidget):
     def _reload(self, message: str) -> None:
         with busy(self._overlay, message):
             self._cancel_add()
-            # the model doesn't keep the file the core was loaded from
-            self._read_core(self._core.systemConfigurationFile() or "")
+            file = self._core.systemConfigurationFile()
+            if len(self._core.getLoadedDevices()) <= 1:  # only the Core
+                file = None  # the core keeps it after unloading everything
+            self._read_core(file or "")
 
     def _read_core(self, config_file: str) -> None:
         """Rebuild the model, loaded from `config_file`, from the core."""

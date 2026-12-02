@@ -939,6 +939,10 @@ def test_new_config(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> No
     loaded.assert_called_once()
     reload.assert_not_called()
 
+    # the core may report it later, too
+    global_mmcore.events.systemConfigurationLoaded.emit()
+    assert wdg.model.config_file == ""
+
 
 def test_reset_config_before_scan(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
