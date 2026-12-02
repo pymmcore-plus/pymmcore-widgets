@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from pymmcore_plus import DeviceType, Keyword
 from qtpy.QtCore import QSize, Qt, Signal
-from qtpy.QtGui import QPalette
+from qtpy.QtGui import QFont, QPalette
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -62,7 +62,7 @@ def unique_label(base: str, taken: Container[str]) -> str:
 
 
 class PaneTitle(QLabel):
-    """Heading of a pane, as tall as the input controls at every font and zoom.
+    """Bold heading of a pane, as tall as the input controls at every font and zoom.
 
     The Available Devices heading shares its row with a filter and a combo box,
     so all headings match that height to keep the panes' tables aligned.
@@ -70,6 +70,9 @@ class PaneTitle(QLabel):
 
     def __init__(self, text: str) -> None:
         super().__init__(text)
+        font = QFont()
+        font.setBold(True)  # only: the size follows the parent's
+        self.setFont(font)
         # some styles space a label and a header widget differently from the table
         policy = self.sizePolicy()
         policy.setControlType(QSizePolicy.ControlType.DefaultType)

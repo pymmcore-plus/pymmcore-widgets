@@ -22,8 +22,12 @@ from qtpy.QtWidgets import (
 )
 
 from pymmcore_widgets import HardwareConfigWidget
-from pymmcore_widgets._util import combo_box_height
-from pymmcore_widgets.hardware_config._panes import AvailableDevicesPane, unique_label
+from pymmcore_widgets._util import SeparatorWidget, combo_box_height
+from pymmcore_widgets.hardware_config._panes import (
+    AvailableDevicesPane,
+    PaneTitle,
+    unique_label,
+)
 from pymmcore_widgets.hardware_config._peripherals import PeripheralsDialog
 
 from .conftest import TEST_CONFIG
@@ -169,11 +173,16 @@ def test_tables_are_aligned_and_filter_stays_usable(
         assert size == pytest.approx(sum(sizes) * part / sum(wdg._SPLIT), abs=3)
     assert aligned()
 
+    titles = wdg.findChildren(PaneTitle)
+    assert len(titles) == 4
     font = wdg.font()
     for factor in (2, 0.8, 1.5):
         font.setPointSizeF(wdg.font().pointSizeF() * factor)
         wdg.setFont(font)
         qtbot.waitUntil(aligned)
+        for title in titles:
+            assert title.font().bold()
+            assert title.font().pointSizeF() == wdg.font().pointSizeF()
 
     # as narrow as it gets, the pane leaves room to type in the filter
     pane = wdg._available
@@ -988,7 +997,8 @@ def test_dirty_changed_is_emitted_once_per_change(
 
 def test_buttons_can_be_hidden(wdg: HardwareConfigWidget) -> None:
     wdg.show()
-    buttons = list(wdg._button_icons)
+    buttons = [*wdg._button_icons, *wdg.findChildren(SeparatorWidget)]
+    assert len(buttons) == 4
     assert all(button.isVisible() for button in buttons)
     wdg.setButtonsVisible(False)
     assert not any(button.isVisible() for button in buttons)

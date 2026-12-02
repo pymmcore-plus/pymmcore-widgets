@@ -21,6 +21,7 @@ from qtpy.QtWidgets import (
 )
 
 from pymmcore_widgets._busy import BusyOverlay, busy
+from pymmcore_widgets._util import SeparatorWidget
 
 from ._panes import (
     CORE_ROLES,
@@ -139,8 +140,7 @@ class HardwareConfigWidget(QWidget):
             self._splitter.setStretchFactor(i, stretch)
 
         self._buttons = QWidget()
-        buttons_layout = QHBoxLayout(self._buttons)
-        buttons_layout.setContentsMargins(0, 0, 0, 0)
+        buttons_row = QHBoxLayout()
         self._button_icons: dict[QPushButton, str] = {}
         for text, icon, slot in (
             ("New", "material-symbols:add-box-outline-rounded", self.newConfig),
@@ -150,9 +150,13 @@ class HardwareConfigWidget(QWidget):
             button = QPushButton(text)
             button.setProperty("variant", "primary")
             button.clicked.connect(slot)
-            buttons_layout.addWidget(button)
+            buttons_row.addWidget(button)
             self._button_icons[button] = icon
-        buttons_layout.addStretch()
+        buttons_row.addStretch()
+        buttons_layout = QVBoxLayout(self._buttons)
+        buttons_layout.setContentsMargins(0, 0, 0, 0)
+        buttons_layout.addLayout(buttons_row)
+        buttons_layout.addWidget(SeparatorWidget())
         self._update_icons()
 
         layout = QVBoxLayout(self)
@@ -316,7 +320,7 @@ class HardwareConfigWidget(QWidget):
             self._loading = False
 
     def setButtonsVisible(self, visible: bool) -> None:
-        """Show or hide the row with the New, Load… and Save… buttons."""
+        """Show or hide the New, Load… and Save… buttons, and the line below them."""
         self._buttons.setVisible(visible)
 
     # --------------------- Hooks for subclasses ---------------------
