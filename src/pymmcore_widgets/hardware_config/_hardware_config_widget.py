@@ -15,20 +15,19 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QMessageBox,
     QPushButton,
+    QSplitter,
     QStyle,
     QVBoxLayout,
     QWidget,
 )
 
 from pymmcore_widgets._busy import BusyOverlay, busy
-from pymmcore_widgets._util import SeparatorWidget
 
 from ._panes import (
     CORE_ROLES,
     AvailableDevicesPane,
     CoreRolesPane,
     InstalledDevicesPane,
-    LineSplitter,
     set_button_icon,
     unique_label,
 )
@@ -127,12 +126,12 @@ class HardwareConfigWidget(QWidget):
         self._available_layout.setContentsMargins(0, 0, 0, 0)
         self._available_layout.addWidget(self._available, 1)
 
-        self._details = LineSplitter(Qt.Orientation.Vertical)
+        self._details = QSplitter(Qt.Orientation.Vertical)
         self._details.addWidget(self._installed)
         self._details.addWidget(self._setup)
 
         # available devices | installed devices over settings | default devices
-        self._splitter = LineSplitter(Qt.Orientation.Horizontal)
+        self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.addWidget(available)
         self._splitter.addWidget(self._details)
         self._splitter.addWidget(self._roles)
@@ -140,7 +139,7 @@ class HardwareConfigWidget(QWidget):
             self._splitter.setStretchFactor(i, stretch)
 
         self._buttons = QWidget()
-        buttons_row = QHBoxLayout()
+        buttons_layout = QHBoxLayout(self._buttons)
         self._button_icons: dict[QPushButton, str] = {}
         for text, icon, slot in (
             ("New", "material-symbols:add-box-outline-rounded", self.newConfig),
@@ -150,12 +149,9 @@ class HardwareConfigWidget(QWidget):
             button = QPushButton(text)
             button.setProperty("variant", "primary")
             button.clicked.connect(slot)
-            buttons_row.addWidget(button)
+            buttons_layout.addWidget(button)
             self._button_icons[button] = icon
-        buttons_row.addStretch()
-        buttons_layout = QVBoxLayout(self._buttons)
-        buttons_layout.addLayout(buttons_row)
-        buttons_layout.addWidget(SeparatorWidget())
+        buttons_layout.addStretch()
 
         layout = QVBoxLayout(self)
         left, _, right, bottom = layout.getContentsMargins()
@@ -323,7 +319,7 @@ class HardwareConfigWidget(QWidget):
             self._loading = False
 
     def setButtonsVisible(self, visible: bool) -> None:
-        """Show or hide the New, Load… and Save… buttons, and the line below them."""
+        """Show or hide the New, Load… and Save… buttons."""
         self._buttons.setVisible(visible)
 
     # --------------------- Hooks for subclasses ---------------------
@@ -387,16 +383,10 @@ class HardwareConfigWidget(QWidget):
             self._update_spacing()
 
     def _update_spacing(self) -> None:
-        """Use the style's button margin around the buttons and the lines."""
+        """Space the buttons by the style's button margin."""
         # the layout spacing and margin of some styles are much larger
         spacing = self.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
-        self._buttons.layout().setSpacing(spacing)
-        self._buttons.layout().setContentsMargins(0, spacing, 0, 0)
-        for splitter in (self._splitter, self._details):
-            splitter.setHandleWidth(2 * spacing + 1)
-        # in the panes rather than above them, so that the lines meet
-        for i in range(self._splitter.count()):
-            self._splitter.widget(i).setContentsMargins(0, spacing, 0, 0)
+        self._buttons.layout().setContentsMargins(0, spacing, 0, 2 * spacing)
 
     def _update_icons(self) -> None:
         for button, icon in self._button_icons.items():

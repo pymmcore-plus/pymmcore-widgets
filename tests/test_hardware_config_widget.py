@@ -24,7 +24,7 @@ from qtpy.QtWidgets import (
 )
 
 from pymmcore_widgets import HardwareConfigWidget
-from pymmcore_widgets._util import SeparatorWidget, combo_box_height
+from pymmcore_widgets._util import combo_box_height
 from pymmcore_widgets.hardware_config._panes import (
     AvailableDevicesPane,
     PaneTitle,
@@ -223,35 +223,16 @@ def test_spacing_follows_the_style(wdg: HardwareConfigWidget) -> None:
                 return 17
             return int(super().pixelMetric(metric, *args))
 
+    def margins() -> tuple[int, int]:
+        margins = wdg._buttons.layout().contentsMargins()
+        return margins.top(), margins.bottom()
+
     margin = wdg.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
-    assert wdg._buttons.layout().spacing() == margin
+    assert margins() == (margin, 2 * margin)
     style = Style()
     style.setParent(wdg)
     wdg.setStyle(style)
-    assert wdg._buttons.layout().spacing() == 17
-    assert wdg._buttons.layout().contentsMargins().top() == 17
-    assert wdg._splitter.handleWidth() == wdg._details.handleWidth() == 35
-
-
-def test_lines_between_the_panes_meet(wdg: HardwareConfigWidget, qtbot: QtBot) -> None:
-    wdg.show()
-    qtbot.waitExposed(wdg)
-    image = wdg.grab().toImage()
-    ratio = image.devicePixelRatio()
-    gray = QColor(Qt.GlobalColor.gray).name()
-
-    line = wdg.findChild(SeparatorWidget)
-    bottom = line.mapTo(wdg, line.rect().bottomLeft()).y()
-    for i in (1, 2):
-        handle = wdg._splitter.handle(i)
-        rect = handle.rect().translated(handle.mapTo(wdg, handle.rect().topLeft()))
-        assert rect.top() == bottom + 1
-        row = [
-            image.pixelColor(x, int(rect.center().y() * ratio)).name()
-            for x in range(int(rect.left() * ratio), int(rect.right() * ratio))
-        ]
-        assert gray in row
-        assert row[0] != gray and row[-1] != gray
+    assert margins() == (17, 34)
 
 
 # ---------------------------- adding and removing ----------------------------
@@ -1045,11 +1026,9 @@ def test_dirty_changed_is_emitted_once_per_change(
 
 def test_buttons_can_be_hidden(wdg: HardwareConfigWidget) -> None:
     wdg.show()
-    buttons = [*wdg._button_icons, *wdg.findChildren(SeparatorWidget)]
-    assert len(buttons) == 4
-    assert all(button.isVisible() for button in buttons)
+    assert all(button.isVisible() for button in wdg._button_icons)
     wdg.setButtonsVisible(False)
-    assert not any(button.isVisible() for button in buttons)
+    assert not any(button.isVisible() for button in wdg._button_icons)
 
 
 # ---------------------------- hooks ----------------------------

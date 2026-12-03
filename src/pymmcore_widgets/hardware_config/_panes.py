@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from pymmcore_plus import DeviceType, Keyword
 from qtpy.QtCore import QSize, Qt, Signal
-from qtpy.QtGui import QFont, QPainter, QPaintEvent, QPalette
+from qtpy.QtGui import QFont, QPalette
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -17,8 +17,6 @@ from qtpy.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSizePolicy,
-    QSplitter,
-    QSplitterHandle,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -90,27 +88,6 @@ class PaneTitle(QLabel):
         line_edit.setFont(self.font())
         height = max(combo_box_height(self), line_edit.sizeHint().height())
         return QSize(hint.width(), max(hint.height(), height))
-
-
-class _LineHandle(QSplitterHandle):
-    """Splitter handle drawn as a line in its middle."""
-
-    def paintEvent(self, a0: QPaintEvent | None) -> None:
-        painter = QPainter(self)
-        painter.setPen(Qt.GlobalColor.gray)  # as SeparatorWidget
-        rect = self.rect()
-        center = rect.center()
-        if self.orientation() == Qt.Orientation.Horizontal:
-            painter.drawLine(center.x(), rect.top(), center.x(), rect.bottom())
-        else:
-            painter.drawLine(rect.left(), center.y(), rect.right(), center.y())
-
-
-class LineSplitter(QSplitter):
-    """Splitter with a line between its widgets, in any style."""
-
-    def createHandle(self) -> QSplitterHandle:
-        return _LineHandle(self.orientation(), self)
 
 
 class _DeviceTable(QTableWidget):
