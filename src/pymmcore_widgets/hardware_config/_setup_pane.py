@@ -11,6 +11,7 @@ from qtpy.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLayout,
@@ -26,7 +27,7 @@ from qtpy.QtWidgets import (
 
 from pymmcore_widgets._util import use_combo_row_height
 
-from ._panes import PaneTitle, set_button_icon
+from ._panes import set_button_icon
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -78,7 +79,7 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
     return line
 
 
-class DeviceSetupPane(QWidget):
+class DeviceSetupPane(QGroupBox):
     """Settings of the selected device.
 
     For a device about to be added: its label, then its pre-init properties. For
@@ -100,8 +101,6 @@ class DeviceSetupPane(QWidget):
         super().__init__(parent)
         self._add_btn: QPushButton | None = None
 
-        self._title = PaneTitle("Device Setup")
-
         self._body = QWidget()
         self._body_layout = QVBoxLayout(self._body)
         self._body_layout.setContentsMargins(0, 0, 0, 0)
@@ -110,10 +109,12 @@ class DeviceSetupPane(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setWidget(self._body)
+        # show the background of the group box, which differs in some styles
+        self._body.setAutoFillBackground(False)
+        if (viewport := scroll.viewport()) is not None:
+            viewport.setAutoFillBackground(False)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._title)
         layout.addWidget(scroll, 1)
 
         self.show_empty()
@@ -235,7 +236,7 @@ class DeviceSetupPane(QWidget):
 
     def _reset(self, title: str) -> None:
         """Clear the body and set the pane title."""
-        self._title.setText(title)
+        self.setTitle(title.replace("&", "&&"))  # not a mnemonic
         _clear_layout(self._body_layout)
         self._add_btn = None
 

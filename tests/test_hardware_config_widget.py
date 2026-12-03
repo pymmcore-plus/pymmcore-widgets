@@ -7,7 +7,7 @@ import pytest
 from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection
 from pymmcore_plus.model import AvailableDevice, Device, Microscope, Property
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
-from qtpy.QtGui import QColor, QPalette
+from qtpy.QtGui import QColor, QPainter, QPaintEvent, QPalette
 from qtpy.QtWidgets import (
     QComboBox,
     QDialog,
@@ -18,6 +18,7 @@ from qtpy.QtWidgets import (
     QMessageBox,
     QProxyStyle,
     QPushButton,
+    QScrollArea,
     QStyle,
     QTableWidget,
     QWidget,
@@ -27,10 +28,10 @@ from pymmcore_widgets import HardwareConfigWidget
 from pymmcore_widgets._util import combo_box_height
 from pymmcore_widgets.hardware_config._panes import (
     AvailableDevicesPane,
-    PaneTitle,
     unique_label,
 )
 from pymmcore_widgets.hardware_config._peripherals import PeripheralsDialog
+from pymmcore_widgets.hardware_config._setup_pane import DeviceSetupPane
 
 from .conftest import TEST_CONFIG
 
@@ -83,7 +84,7 @@ def _begin_add_dcam(wdg: HardwareConfigWidget) -> Device:
     _select_available(wdg, "DCam")
     wdg._setup._add_btn.click()
     assert wdg._pending is not None
-    assert wdg._setup._title.text() == wdg._pending.name
+    assert wdg._setup.title() == wdg._pending.name
     return wdg._pending
 
 
@@ -157,7 +158,7 @@ def test_table_rows_are_as_tall_as_a_combo_box(wdg: HardwareConfigWidget) -> Non
         assert table.rowHeight(0) == combo_box_height(table) + 1  # the grid line
 
 
-def test_tables_are_aligned_and_filter_stays_usable(
+def test_pane_sizes_and_filter_stays_usable(
     wdg: HardwareConfigWidget, qtbot: QtBot
 ) -> None:
     wdg.resize(1800, 800)
@@ -165,28 +166,10 @@ def test_tables_are_aligned_and_filter_stays_usable(
     wdg.show()
     qtbot.waitExposed(wdg)
 
-    panes = (wdg._available, wdg._installed, wdg._roles)
-
-    def aligned() -> bool:
-        tops = {p._table.mapTo(wdg, p._table.rect().topLeft()).y() for p in panes}
-        return len(tops) == 1
-
     sizes = wdg._splitter.sizes()
     for size, part in zip(sizes, wdg._SPLIT, strict=True):
         assert size == pytest.approx(sum(sizes) * part / sum(wdg._SPLIT), abs=3)
-    assert aligned()
     assert wdg._installed.height() == pytest.approx(wdg._setup.height(), abs=1)
-
-    titles = wdg.findChildren(PaneTitle)
-    assert len(titles) == 4
-    font = wdg.font()
-    for factor in (2, 0.8, 1.5):
-        font.setPointSizeF(wdg.font().pointSizeF() * factor)
-        wdg.setFont(font)
-        qtbot.waitUntil(aligned)
-        for title in titles:
-            assert title.font().bold()
-            assert title.font().pointSizeF() == wdg.font().pointSizeF()
 
     # as narrow as it gets, the pane leaves room to type in the filter
     pane = wdg._available
@@ -227,7 +210,13 @@ def test_spacing_follows_the_style(wdg: HardwareConfigWidget) -> None:
 
     def spacing() -> tuple[int, int, set[int]]:
         margins = wdg._buttons.layout().contentsMargins()
-        return margins.top(), margins.bottom(), {p.layout().spacing() for p in panes}
+        layouts = [p.layout() for p in panes]
+        content = {m for lay in layouts for m in lay.getContentsMargins()}
+        return (
+            margins.top(),
+            margins.bottom(),
+            content | {lay.spacing() for lay in layouts},
+        )
 
     margin = wdg.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
     assert spacing() == (margin, 2 * margin, {margin})
@@ -254,7 +243,7 @@ def test_add_device(
 
     assert "DCam" in _installed_labels(wdg)
     assert wdg._pending is None
-    assert wdg._setup._title.text() == "DCam"
+    assert wdg._setup.title() == "DCam"
     assert wdg.model.get_device("DCam").initialized
     assert float(global_mmcore.getProperty("DCam", "MaximumExposureMs")) == 5000
     assert wdg.isDirty()
@@ -313,7 +302,7 @@ def test_selecting_another_available_device_abandons_a_pending_add(
     _select_available(wdg, "DStateDevice")
     assert pending.name not in global_mmcore.getLoadedDevices()
     assert wdg._pending is None
-    assert wdg._setup._title.text() == "DStateDevice"
+    assert wdg._setup.title() == "DStateDevice"
 
 
 def test_selecting_an_installed_device_abandons_a_pending_add(
@@ -323,7 +312,7 @@ def test_selecting_an_installed_device_abandons_a_pending_add(
     _select_installed(wdg, "XY")
     assert pending.name not in global_mmcore.getLoadedDevices()
     assert wdg._pending is None
-    assert wdg._setup._title.text() == "XY"
+    assert wdg._setup.title() == "XY"
     # only one of the lists has a selection
     assert wdg._available._table.selected_object() is None
 
@@ -335,7 +324,7 @@ def test_reloading_abandons_a_pending_add(
     wdg.reloadModel()
     assert pending.name not in global_mmcore.getLoadedDevices()
     assert wdg._pending is None
-    assert wdg._setup._title.text() == "Device Setup"
+    assert wdg._setup.title() == "Device Setup"
 
 
 def test_remove_device(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> None:
@@ -404,7 +393,33 @@ def test_failed_property_change(wdg: HardwareConfigWidget, warning: Mock) -> Non
 @pytest.mark.parametrize("label", ["Camera", "XY", "Z", "Objective", "DHub"])
 def test_show_installed_devices(wdg: HardwareConfigWidget, label: str) -> None:
     _select_installed(wdg, label)
-    assert wdg._setup._title.text() == label
+    assert wdg._setup.title() == label
+
+
+def test_setup_title_is_not_a_mnemonic(qtbot: QtBot) -> None:
+    pane = DeviceSetupPane()
+    qtbot.addWidget(pane)
+    pane.show_installed(Device(name="R&D"))
+    assert pane.title() == "R&&D"
+
+
+def test_settings_show_the_background_of_their_pane(qtbot: QtBot) -> None:
+    color = QColor("#123456")
+
+    class Pane(DeviceSetupPane):
+        def paintEvent(self, a0: QPaintEvent | None) -> None:
+            QPainter(self).fillRect(self.rect(), color)
+
+    pane = Pane()
+    qtbot.addWidget(pane)
+    pane.resize(300, 300)
+    pane.show()
+    qtbot.waitExposed(pane)
+
+    scroll = pane.findChild(QScrollArea)
+    image = pane.grab().toImage()
+    point = scroll.geometry().center() * image.devicePixelRatio()
+    assert image.pixelColor(point).name() == color.name()
 
 
 # ---------------------------- core events ----------------------------
@@ -672,7 +687,7 @@ def test_rename_device(
     assert global_mmcore.getFocusDevice() == "Piezo"
     assert global_mmcore.getParentLabel("Piezo") == "DHub1"
     assert "Piezo" in _installed_labels(wdg)
-    assert wdg._setup._title.text() == "Piezo"
+    assert wdg._setup.title() == "Piezo"
     assert wdg.isDirty()
 
     _rename(wdg, "Dichroic", "Wheel")

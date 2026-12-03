@@ -6,17 +6,16 @@ from typing import TYPE_CHECKING, Any
 
 from pymmcore_plus import DeviceType, Keyword
 from qtpy.QtCore import QSize, Qt, Signal
-from qtpy.QtGui import QFont, QPalette
+from qtpy.QtGui import QPalette
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QPushButton,
-    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -25,7 +24,7 @@ from qtpy.QtWidgets import (
 from superqt.iconify import QIconifyIcon
 from superqt.utils import signals_blocked
 
-from pymmcore_widgets._util import combo_box_height, use_combo_row_height
+from pymmcore_widgets._util import use_combo_row_height
 
 if TYPE_CHECKING:
     from collections.abc import Container, Mapping, Sequence
@@ -57,33 +56,6 @@ def unique_label(base: str, taken: Container[str]) -> str:
     while label in taken:
         label, i = f"{base}-{i}", i + 1
     return label
-
-
-class PaneTitle(QLabel):
-    """Bold heading of a pane, as tall as the input controls at every font and zoom.
-
-    The Available Devices heading shares its row with a filter and a combo box,
-    so all headings match that height to keep the panes' tables aligned.
-    """
-
-    def __init__(self, text: str) -> None:
-        super().__init__(text)
-        font = QFont()
-        font.setBold(True)  # only: the size follows the parent's
-        self.setFont(font)
-
-    def sizeHint(self) -> QSize:
-        return self._with_control_height(super().sizeHint())
-
-    def minimumSizeHint(self) -> QSize:
-        return self._with_control_height(super().minimumSizeHint())
-
-    def _with_control_height(self, hint: QSize) -> QSize:
-        line_edit = QLineEdit()
-        line_edit.setStyle(self.style())
-        line_edit.setFont(self.font())
-        height = max(combo_box_height(self), line_edit.sizeHint().height())
-        return QSize(hint.width(), max(hint.height(), height))
 
 
 class _DeviceTable(QTableWidget):
@@ -134,7 +106,7 @@ class _FilterEdit(QLineEdit):
         return QSize(hint.width() + text_width, hint.height())
 
 
-class AvailableDevicesPane(QWidget):
+class AvailableDevicesPane(QGroupBox):
     """Every device offered by the installed device adapters."""
 
     deviceSelected = Signal(object)  # AvailableDevice | None
@@ -142,7 +114,7 @@ class AvailableDevicesPane(QWidget):
     HEADERS = ("Module", "Adapter", "Type")
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__("Available Devices", parent)
         self._devices: list[AvailableDevice] = []
         self._hub_libraries: set[str] = set()
 
@@ -152,12 +124,6 @@ class AvailableDevicesPane(QWidget):
         self._filter.textChanged.connect(self._apply_filter)
 
         self._type = QComboBox()
-        # fill the row rather than sizing it: after zooming out, a combo box's
-        # minimum height can lag behind, which would keep this row too tall and
-        # push this pane's table out of line with the others
-        self._type.setSizePolicy(
-            self._type.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Ignored
-        )
         self._type.currentIndexChanged.connect(self._apply_filter)
 
         # off by default: a hub is normally added first, then its peripherals
@@ -170,21 +136,16 @@ class AvailableDevicesPane(QWidget):
         self._table = _DeviceTable(self.HEADERS)
         self._table.itemSelectionChanged.connect(self._on_selection_changed)
 
-        # in the heading's row, so this table lines up with the other panes'
-        header = QWidget()
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.addWidget(PaneTitle("Available Devices"))
-        header_layout.addWidget(self._filter, 1)
-        header_layout.addWidget(self._type)
-        header_layout.addWidget(self._hub_children)
+        filters = QHBoxLayout()
+        filters.addWidget(self._filter, 1)
+        filters.addWidget(self._type)
+        filters.addWidget(self._hub_children)
         # the macOS style would add a margin around these, making the row taller
         for control in (self._type, self._hub_children):
             control.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(header)
+        layout.addLayout(filters)
         layout.addWidget(self._table, 1)
 
     # ── data ──────────────────────────────────────────────────────
@@ -270,7 +231,7 @@ class AvailableDevicesPane(QWidget):
         self.deviceSelected.emit(self._table.selected_object())
 
 
-class InstalledDevicesPane(QWidget):
+class InstalledDevicesPane(QGroupBox):
     """Devices currently part of the configuration."""
 
     deviceSelected = Signal(object)  # Device | None
@@ -279,7 +240,7 @@ class InstalledDevicesPane(QWidget):
     HEADERS = ("Label", "Adapter", "Type")
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__("Installed Devices", parent)
 
         self._table = _DeviceTable(self.HEADERS)
         self._table.itemSelectionChanged.connect(self._on_selection_changed)
@@ -294,8 +255,6 @@ class InstalledDevicesPane(QWidget):
         bottom.addWidget(self._remove_btn)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(PaneTitle("Installed Devices"))
         layout.addWidget(self._table, 1)
         layout.addLayout(bottom)
 
@@ -326,7 +285,7 @@ class InstalledDevicesPane(QWidget):
             self.removeRequested.emit(dev)
 
 
-class CoreRolesPane(QWidget):
+class CoreRolesPane(QGroupBox):
     """Which device fills each Core role."""
 
     roleChanged = Signal(str, str)  # Core property, device label (or "1"/"0")
@@ -336,7 +295,7 @@ class CoreRolesPane(QWidget):
     ROLES = frozenset({*(role for role, *_ in CORE_ROLES), AUTO_SHUTTER})
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__("Default Devices", parent)
 
         self._table = QTableWidget(len(CORE_ROLES) + 1, len(self.HEADERS))
         self._table.setHorizontalHeaderLabels(list(self.HEADERS))
@@ -381,8 +340,6 @@ class CoreRolesPane(QWidget):
             self._table.setCellWidget(row, 1, combo)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(PaneTitle("Default Devices"))
         layout.addWidget(self._table, 1)
 
     def set_roles(

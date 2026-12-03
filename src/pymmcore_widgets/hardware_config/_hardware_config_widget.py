@@ -383,12 +383,13 @@ class HardwareConfigWidget(QWidget):
             self._update_spacing()
 
     def _update_spacing(self) -> None:
-        """Space the buttons and the pane titles by the style's button margin."""
+        """Space the buttons and the panes' content by the style's button margin."""
         # the layout spacing and margin of some styles are much larger
         spacing = self.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
         self._buttons.layout().setContentsMargins(0, spacing, 0, 2 * spacing)
         for pane in (self._available, self._installed, self._setup, self._roles):
             pane.layout().setSpacing(spacing)
+            pane.layout().setContentsMargins(spacing, spacing, spacing, spacing)
 
     def _update_icons(self) -> None:
         for button, icon in self._button_icons.items():
