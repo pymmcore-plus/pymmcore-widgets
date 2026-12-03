@@ -223,16 +223,18 @@ def test_spacing_follows_the_style(wdg: HardwareConfigWidget) -> None:
                 return 17
             return int(super().pixelMetric(metric, *args))
 
-    def margins() -> tuple[int, int]:
+    panes = (wdg._available, wdg._installed, wdg._setup, wdg._roles)
+
+    def spacing() -> tuple[int, int, set[int]]:
         margins = wdg._buttons.layout().contentsMargins()
-        return margins.top(), margins.bottom()
+        return margins.top(), margins.bottom(), {p.layout().spacing() for p in panes}
 
     margin = wdg.style().pixelMetric(QStyle.PixelMetric.PM_ButtonMargin)
-    assert margins() == (margin, 2 * margin)
+    assert spacing() == (margin, 2 * margin, {margin})
     style = Style()
     style.setParent(wdg)
     wdg.setStyle(style)
-    assert margins() == (17, 34)
+    assert spacing() == (17, 34, {17})
 
 
 # ---------------------------- adding and removing ----------------------------

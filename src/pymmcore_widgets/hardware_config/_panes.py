@@ -71,10 +71,6 @@ class PaneTitle(QLabel):
         font = QFont()
         font.setBold(True)  # only: the size follows the parent's
         self.setFont(font)
-        # some styles space a label and a header widget differently from the table
-        policy = self.sizePolicy()
-        policy.setControlType(QSizePolicy.ControlType.DefaultType)
-        self.setSizePolicy(policy)
 
     def sizeHint(self) -> QSize:
         return self._with_control_height(super().sizeHint())
