@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from pymmcore_plus import FocusDirection, Keyword
-from pymmcore_plus.model import Microscope, Setting
+from pymmcore_plus.model import AvailableDevice, Device, Microscope, Property, Setting
 from pymmcore_plus.model._config_group import ConfigGroup, ConfigPreset
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QCloseEvent, QFocusEvent
@@ -294,6 +294,36 @@ def test_accept_saves_and_reloads(
     assert out.exists()
     # Core should have been reloaded from the saved file
     assert global_mmcore.systemConfigurationFile() == str(out)
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_accept_saves_new_port_settings(
+    global_mmcore: CMMCorePlus, qtbot: QtBot, tmp_path: Path, loaded: bool
+) -> None:
+    """The settings of a port that is only in the core are saved."""
+    wiz = ConfigWizard("", core=global_mmcore)
+    qtbot.addWidget(wiz)
+    wiz.show()
+    for _ in range(5):
+        wiz.next()
+
+    # "DCam" plays the port, for a pre-init property other than its default.
+    if loaded:
+        global_mmcore.loadDevice("COM3", "DemoCamera", "DCam")
+        global_mmcore.setProperty("COM3", "MaximumExposureMs", 5000)
+        global_mmcore.initializeDevice("COM3")
+    port = AvailableDevice(name="COM3", library="DemoCamera", adapter_name="DCam")
+    dev = Device(name="Dev", library="DemoCamera", adapter_name="DWheel")
+    dev.properties.append(Property("Dev", Keyword.Port.value, "COM3"))
+    wiz._model.devices.append(dev)
+
+    wiz.setField(DEST_CONFIG, str(tmp_path / "out.cfg"))
+    with patch.object(Microscope, "available_serial_devices", [port]):
+        wiz.accept()
+
+    # Core has been reloaded from the saved file
+    exposure = float(global_mmcore.getProperty("COM3", "MaximumExposureMs"))
+    assert (exposure == 5000) is loaded
 
 
 def test_close_event_no_changes_does_not_prompt(

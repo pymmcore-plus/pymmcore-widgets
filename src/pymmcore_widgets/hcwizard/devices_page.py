@@ -421,11 +421,6 @@ class _AvailableDevicesWidget(QWidget):
         )
 
         self._model.devices.append(dev)
-        if dev.port:
-            for port_dev in self._model.available_serial_devices:
-                if dev.port == port_dev.name:
-                    port_dev.update_from_core(self._core)
-
         self.touchedModel.emit()
 
         if dev.device_type == DeviceType.Hub:

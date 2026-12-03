@@ -121,6 +121,12 @@ class ConfigWizard(QWizard):
         # Matches Java's MicroscopeModel.checkConfigurations().
         self._check_configurations()
 
+        # A port chosen in the wizard is only in the core: read the settings to save.
+        loaded = self._core.getLoadedDevices()
+        for port in self._model.assigned_com_ports:
+            if port.name in loaded:
+                port.update_from_core(self._core)
+
         self._model.save(dest_path)
 
         # Unload all devices and reload from the saved file so that the core
