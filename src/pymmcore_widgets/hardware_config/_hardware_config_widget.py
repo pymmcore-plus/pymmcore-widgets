@@ -275,6 +275,8 @@ class HardwareConfigWidget(QWidget):
                         logger.warning("Failed to load devices of %s: %s", path, e)
                         self._read_core("")
                         raise error from None  # it says more
+                    if not self._failed:
+                        raise  # for something other than a device
         finally:
             self._loading = False
         if self._failed:

@@ -1120,6 +1120,20 @@ def test_failed_hardware_is_forgotten_with_the_configuration(
     assert global_mmcore.getCameraDevice() == "Camera"
 
 
+def test_load_that_fails_for_something_other_than_a_device(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
+) -> None:
+    """The devices are loaded, but the error is reported."""
+    devices = _installed_labels(wdg)
+    path = tmp_path / "invalid.cfg"
+    text = Path(TEST_CONFIG).read_text()
+    path.write_text(f"{text}\nConfigGroup,System,Startup,Camera,Binning,99")
+    with pytest.raises(RuntimeError, match="Binning"):
+        wdg.loadFile(str(path))
+    assert _installed_labels(wdg) == devices
+    assert set(global_mmcore.getLoadedDevices()) == {"Core", *devices}
+
+
 @pytest.mark.parametrize("text", ["Device,Camera", "Device,A,B,C\n#py pyDevice,D,E,F"])
 def test_load_of_something_else(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path, text: str
