@@ -13,6 +13,7 @@ from qtpy.QtCore import QEvent, Qt, Signal
 from qtpy.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
+    QLabel,
     QMessageBox,
     QPushButton,
     QSplitter,
@@ -20,6 +21,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from superqt.iconify import QIconifyIcon
 
 from pymmcore_widgets._busy import BusyOverlay, busy
 
@@ -38,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from pymmcore_plus.model import AvailableDevice, Property
-    from qtpy.QtGui import QResizeEvent, QShowEvent
+    from qtpy.QtGui import QCloseEvent, QResizeEvent, QShowEvent
 
 CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
 
@@ -62,7 +64,8 @@ class HardwareConfigWidget(QWidget):
 
     Adding, removing or renaming a device, and changing a property or a role, acts on
     the running core right away. Only saving the file is deferred: nothing restores
-    the previous system.
+    the previous system. Closing the widget asks whether to save unsaved edits; if it
+    is in another window, that window has to check `isDirty` when it is closed.
 
     Parameters
     ----------
@@ -152,6 +155,14 @@ class HardwareConfigWidget(QWidget):
             buttons_layout.addWidget(button)
             self._button_icons[button] = icon
         buttons_layout.addStretch()
+        unsaved_icon = QLabel()
+        warning = QIconifyIcon("mdi:alert-circle-outline", color="orange")
+        unsaved_icon.setPixmap(warning.pixmap(16, 16))
+        self._unsaved_label = QLabel("Unsaved changes")
+        for label in (unsaved_icon, self._unsaved_label):
+            label.hide()
+            buttons_layout.addWidget(label)
+            self.dirtyChanged.connect(label.setVisible)
 
         layout = QVBoxLayout(self)
         left, _, right, bottom = layout.getContentsMargins()
@@ -319,7 +330,7 @@ class HardwareConfigWidget(QWidget):
             self._loading = False
 
     def setButtonsVisible(self, visible: bool) -> None:
-        """Show or hide the New, Load… and Save… buttons."""
+        """Show or hide the row of New, Load… and Save…, and of unsaved changes."""
         self._buttons.setVisible(visible)
 
     # --------------------- Hooks for subclasses ---------------------
@@ -356,6 +367,12 @@ class HardwareConfigWidget(QWidget):
         return AvailableDevicesPane()
 
     # ------------------------- Qt events -------------------------
+
+    def closeEvent(self, a0: QCloseEvent | None) -> None:
+        if a0 is not None and not self._confirm_close():
+            a0.ignore()
+            return
+        super().closeEvent(a0)
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
@@ -838,3 +855,19 @@ class HardwareConfigWidget(QWidget):
             QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
         )
         return bool(reply == QMessageBox.StandardButton.Discard)
+
+    def _confirm_close(self) -> bool:
+        """Ask whether to save unsaved edits, returning False not to close."""
+        if not self._dirty:
+            return True
+        buttons = QMessageBox.StandardButton
+        reply = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            "The configuration has unsaved changes.\n\nSave them before closing?",
+            buttons.Save | buttons.Discard | buttons.Cancel,
+            buttons.Save,
+        )
+        if reply == buttons.Save:
+            return self.saveConfig()
+        return bool(reply == buttons.Discard)

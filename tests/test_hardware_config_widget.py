@@ -61,6 +61,14 @@ def warning() -> Iterator[Mock]:
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def question() -> Iterator[Mock]:
+    """Discard unsaved edits without asking, e.g. when the widget is closed."""
+    discard = QMessageBox.StandardButton.Discard
+    with patch.object(QMessageBox, "question", return_value=discard) as mock:
+        yield mock
+
+
 def _select_available(wdg: HardwareConfigWidget, adapter: str) -> None:
     """Select an adapter of the demo library, all of them children of its hub."""
     pane = wdg._available
@@ -1039,6 +1047,50 @@ def test_dirty_changed_is_emitted_once_per_change(
     assert wdg.saveTo(str(tmp_path / "saved.cfg"))
     assert wdg.saveTo(str(tmp_path / "saved.cfg"))
     assert changes == [True, False]
+
+
+def test_unsaved_changes_label(wdg: HardwareConfigWidget, tmp_path: Path) -> None:
+    wdg.show()
+    assert not wdg._unsaved_label.isVisible()
+    wdg._on_remove_requested(wdg.model.get_device("Z1"))
+    assert wdg._unsaved_label.isVisible()
+    wdg.setButtonsVisible(False)
+    assert not wdg._unsaved_label.isVisible()
+    wdg.setButtonsVisible(True)
+    assert wdg.saveTo(str(tmp_path / "saved.cfg"))
+    assert not wdg._unsaved_label.isVisible()
+
+
+@pytest.mark.parametrize(
+    ("reply", "file", "closes"),
+    [
+        ("Save", "saved.cfg", True),
+        ("Save", "", False),  # dismissed the file dialog
+        ("Discard", "", True),
+        ("Cancel", "", False),
+    ],
+)
+def test_closing_asks_to_save(
+    wdg: HardwareConfigWidget, tmp_path: Path, reply: str, file: str, closes: bool
+) -> None:
+    button = QMessageBox.StandardButton[reply]
+    path = str(tmp_path / file) if file else ""
+    wdg._on_remove_requested(wdg.model.get_device("Z1"))
+    with (
+        patch.object(QMessageBox, "question", return_value=button) as question,
+        patch.object(QFileDialog, "getSaveFileName", return_value=(path, "")),
+    ):
+        assert wdg.close() == closes
+    question.assert_called_once()
+    assert wdg.isDirty() == (not file)
+    assert (tmp_path / "saved.cfg").exists() == bool(file)
+
+
+def test_closing_without_unsaved_edits(
+    wdg: HardwareConfigWidget, question: Mock
+) -> None:
+    assert wdg.close()
+    question.assert_not_called()
 
 
 def test_buttons_can_be_hidden(wdg: HardwareConfigWidget) -> None:
