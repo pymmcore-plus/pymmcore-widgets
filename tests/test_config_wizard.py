@@ -163,6 +163,39 @@ def test_device_setup_dialog(qtbot, global_mmcore: CMMCorePlus):
     assert "MyHub" not in global_mmcore.getLoadedDevices()
 
 
+def test_device_setup_dialog_initialized_port(
+    qtbot: QtBot, global_mmcore: CMMCorePlus
+) -> None:
+    """A port in use is reloaded only if its settings were changed."""
+    # "DCam" plays the port, for its pre-init property.
+    prop = "MaximumExposureMs"
+    global_mmcore.loadDevice("COM3", "DemoCamera", "DCam")
+    global_mmcore.initializeDevice("COM3")
+    dlg = DeviceSetupDialog.for_new_device(global_mmcore, "DemoCamera", "DWheel")
+    qtbot.addWidget(dlg)
+    with patch.object(global_mmcore, "getDevicePropertyNames", return_value=(prop,)):
+        dlg.com_table.rebuild_port("COM3")
+    exposure = dlg.com_table.cellWidget(0, 1)
+
+    with patch.object(global_mmcore, "unloadDevice") as mock:
+        dlg._initialize_port()
+    mock.assert_not_called()
+
+    # a failed attempt does not prevent going back to the previous settings
+    exposure.setValue(5000)
+    with patch.object(global_mmcore, "initializeDevice", side_effect=RuntimeError):
+        with pytest.raises(RuntimeError):
+            dlg._initialize_port()
+    exposure.setValue(10000)
+    dlg._initialize_port()
+    assert float(global_mmcore.getProperty("COM3", prop)) == 10000
+
+    exposure.setValue(5000)
+    dlg._on_ok_clicked()
+    assert dlg.result() == DeviceSetupDialog.DialogCode.Accepted
+    assert float(global_mmcore.getProperty("COM3", prop)) == 5000
+
+
 def test_peripheral_setup_dialog(qtbot, global_mmcore: CMMCorePlus):
     model = Microscope.create_from_core(global_mmcore)
 

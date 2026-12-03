@@ -87,7 +87,7 @@ import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from pymmcore_plus import CMMCorePlus, Keyword
+from pymmcore_plus import CMMCorePlus, DeviceInitializationState, Keyword
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QDialog,
@@ -333,10 +333,25 @@ class DeviceSetupDialog(QDialog):
         if port_dev_label not in self._core.getLoadedDevices():
             return
 
-        for prop_name, prop_value in self.com_table.iterRows():
+        props = list(self.com_table.iterRows())
+        state = self._core.getDeviceInitializationState(port_dev_label)
+        if state != DeviceInitializationState.Uninitialized:
+            if (
+                state == DeviceInitializationState.InitializedSuccessfully
+                and props == self.com_table.applied
+            ):
+                return  # don't reopen a port that other devices may be using
+            # its settings can only be changed before initialization
+            library = self._core.getDeviceLibrary(port_dev_label)
+            adapter = self._core.getDeviceName(port_dev_label)
+            self._core.unloadDevice(port_dev_label)
+            self._core.loadDevice(port_dev_label, library, adapter)
+
+        for prop_name, prop_value in props:
             self._core.setProperty(port_dev_label, prop_name, prop_value)
 
         self._core.initializeDevice(port_dev_label)
+        self.com_table.applied = props
 
     def _show_help(self) -> None:  # pragma: no cover
         from webbrowser import open
@@ -356,6 +371,7 @@ class ComTable(PropTable):
     """Variant of the property table, for com port devices."""
 
     _port_dev_name = ""
+    applied: Sequence[tuple[str, str]] = ()  # the settings of the port in core
 
     def rebuild_port(self, port_dev_name: str, port_library_name: str = "") -> None:
         """Rebuild the table for the given port device.
@@ -373,7 +389,8 @@ class ComTable(PropTable):
             self._core.loadDevice(port_dev_name, port_library_name, port_dev_name)
         prop_names = self._core.getDevicePropertyNames(port_dev_name)
         self.show()
-        return super().rebuild([(port_dev_name, p) for p in prop_names])
+        super().rebuild([(port_dev_name, p) for p in prop_names])
+        self.applied = list(self.iterRows())
 
 
 class LastValueLineEdit(QLineEdit):
