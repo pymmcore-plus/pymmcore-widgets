@@ -1,4 +1,4 @@
-"""Choice of which of a hub's devices to add."""
+"""Choice and setup of the hub's devices to add."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from superqt.utils import signals_blocked
 from pymmcore_widgets._util import use_combo_row_height
 
 from ._panes import unique_label
+from ._setup_pane import DeviceSetupPane
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -139,3 +140,27 @@ class PeripheralsDialog(QDialog):
         else:
             state = Qt.CheckState.PartiallyChecked
         self._select_all.setCheckState(state)
+
+
+class PeripheralSetupDialog(QDialog):
+    """Ask for the pre-init properties of a loaded peripheral.
+
+    They are set in the model only: they apply when the peripheral is initialized.
+    """
+
+    def __init__(self, dev: Device, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Set up {dev.name}")
+
+        self._setup = DeviceSetupPane(self)
+        self._setup.propertyChanged.connect(
+            lambda prop, value: setattr(prop, "value", value)
+        )
+        self._setup.addConfirmed.connect(self.accept)
+        self._setup.addCancelled.connect(self.reject)
+        self._setup.show_pending(dev)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._setup)
+        metrics = self.fontMetrics()
+        self.resize(metrics.averageCharWidth() * 60, metrics.lineSpacing() * 22)

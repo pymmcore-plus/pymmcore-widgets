@@ -7,7 +7,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, Keyword
+from pymmcore_plus import CFGGroup, CMMCorePlus, DeviceType, FocusDirection, Keyword
 from pymmcore_plus.model import Device, Microscope
 from qtpy.QtCore import QEvent, Qt, Signal
 from qtpy.QtWidgets import (
@@ -27,13 +27,16 @@ from pymmcore_widgets._busy import BusyOverlay, busy
 
 from ._panes import (
     CORE_ROLES,
+    WARNING_COLOR,
+    WARNING_ICON,
     AvailableDevicesPane,
     CoreRolesPane,
     InstalledDevicesPane,
     set_button_icon,
     unique_label,
 )
-from ._peripherals import PeripheralsDialog
+from ._peripherals import PeripheralsDialog, PeripheralSetupDialog
+from ._presets import relabel_presets
 from ._setup_pane import DeviceSetupPane
 
 if TYPE_CHECKING:
@@ -56,6 +59,22 @@ def _carry_on(action: str) -> Iterator[None]:
         logger.warning("Failed to %s: %s", action, e)
 
 
+def _serial_device(name: str, library: str) -> Device:
+    return Device(
+        name=name,
+        library=library,
+        adapter_name=name,
+        device_type=DeviceType.Serial,
+    )
+
+
+def _relabel(dev: Device, label: str) -> None:
+    """Change the label of `dev`, in the model only."""
+    dev.name = label
+    for prop in dev.properties:
+        prop.device_name = label
+
+
 class HardwareConfigWidget(QWidget):
     """Edit the hardware loaded in the core, and save it as a configuration file.
 
@@ -66,6 +85,8 @@ class HardwareConfigWidget(QWidget):
     the running core right away. Only saving the file is deferred: nothing restores
     the previous system. Closing the widget asks whether to save unsaved edits; if it
     is in another window, that window has to check `isDirty` when it is closed.
+
+    A device that fails to load stays in the configuration, to be set up again.
 
     Parameters
     ----------
@@ -105,7 +126,7 @@ class HardwareConfigWidget(QWidget):
     ) -> None:
         super().__init__(parent)
         self._core = mmcore or CMMCorePlus.instance()
-        self._model = Microscope()
+        self._set_model(Microscope())
         # device loaded into core but not yet initialized/committed to the model
         self._pending: Device | None = None
         # serial device backing the "Port" of the pending one
@@ -156,7 +177,7 @@ class HardwareConfigWidget(QWidget):
             self._button_icons[button] = icon
         buttons_layout.addStretch()
         unsaved_icon = QLabel()
-        warning = QIconifyIcon("mdi:alert-circle-outline", color="orange")
+        warning = QIconifyIcon(WARNING_ICON, color=WARNING_COLOR)
         unsaved_icon.setPixmap(warning.pixmap(16, 16))
         self._unsaved_label = QLabel("Unsaved changes")
         for label in (unsaved_icon, self._unsaved_label):
@@ -187,6 +208,7 @@ class HardwareConfigWidget(QWidget):
         self._setup.stateLabelChanged.connect(self._on_state_label_changed)
         self._setup.focusDirectionChanged.connect(self._on_focus_direction_changed)
         self._setup.portSelected.connect(self._on_port_selected)
+        self._setup.initializeRequested.connect(self._retry_device)
 
         events = self._core.events
         events.systemConfigurationLoaded.connect(self._on_system_config_loaded)
@@ -231,8 +253,9 @@ class HardwareConfigWidget(QWidget):
     def loadFile(self, path: str) -> bool:
         """Load the configuration file `path` into the core.
 
-        Unsaved edits are discarded without asking. Returns False if the load was
-        refused, and raises an exception if it failed.
+        Unsaved edits are discarded without asking. If only some devices fail, the
+        others are loaded and the user is told. Returns False if the load was refused,
+        and raises an exception if it failed.
         """
         if not self._confirm_load(path):
             return False
@@ -240,10 +263,27 @@ class HardwareConfigWidget(QWidget):
         self._loading = True
         try:
             with busy(self._overlay, f"Loading {Path(path).name}…"):
-                self._load_into_core(path)
-                self._read_core(path)
+                try:
+                    self._load_into_core(path)
+                    self._read_core(path)
+                except FileNotFoundError:
+                    raise  # before unloading anything
+                except Exception as error:
+                    try:
+                        self._load_each_device(path)
+                    except Exception as e:
+                        logger.warning("Failed to load devices of %s: %s", path, e)
+                        self._read_core("")
+                        raise error from None  # it says more
         finally:
             self._loading = False
+        if self._failed:
+            listing = "\n".join(f"  • {d.name}: {e}" for d, e in self._failed.items())
+            self._warn(
+                f"Some devices of {Path(path).name} could not be loaded:\n\n{listing}"
+                "\n\nThey are still part of the configuration. Select one to change "
+                "its settings and initialize it."
+            )
         return True
 
     def promptSavePath(self) -> str:
@@ -272,12 +312,16 @@ class HardwareConfigWidget(QWidget):
         if (target := self._confirm_save(path)) is None:
             return False
         # edited on the core, here (the Core device) or elsewhere
+        self._update_presets()
         with _carry_on("read config groups from the core"):
             self._model.update_config_groups_from_core(self._core)
         with _carry_on("read pixel sizes from the core"):
             self._model.update_pixel_sizes_from_core(self._core)
         with _carry_on("read the Core device"):
             self._model.core_device.update_from_core(self._core)
+        for role, dev in self._vacant_roles.items():
+            if not self._core_role(role):
+                self._model.core_device.set_property(role, dev.name)
         try:
             self._write_config(target)
         except Exception as e:
@@ -304,28 +348,17 @@ class HardwareConfigWidget(QWidget):
             Called once everything is unloaded and before listing the available
             devices, e.g. to change where the core looks for device adapters.
         """
-        core = self._core
         self._cancel_add()
         self._loading = True
         try:
             with busy(self._overlay, message):
-                with _carry_on("unload all devices"):
-                    core.unloadAllDevices()
-                # these don't go with the devices
-                for group in core.getAvailableConfigGroups():
-                    with _carry_on(f"delete config group {group!r}"):
-                        core.deleteConfigGroup(group)
-                for pixel_config in core.getAvailablePixelSizeConfigs():
-                    with _carry_on(f"delete pixel size config {pixel_config!r}"):
-                        core.deletePixelSizeConfig(pixel_config)
-                with _carry_on("reset auto shutter"):
-                    core.setAutoShutter(True)
-                self._model = Microscope()
+                self._clear_core()
+                self._set_model(Microscope())
                 if before_scan is not None:
                     before_scan()
                 self._refresh_all()
             self._set_dirty(False)
-            core.events.systemConfigurationLoaded.emit()
+            self._core.events.systemConfigurationLoaded.emit()
         finally:
             self._loading = False
 
@@ -420,8 +453,21 @@ class HardwareConfigWidget(QWidget):
         events.propertyChanged.disconnect(self._on_core_property_changed)
 
     def _on_system_config_loaded(self) -> None:
-        if not self._loading:
+        if not (self._loading or self._is_partly_loaded()):
             self._reload("Loading configuration…")
+
+    def _is_partly_loaded(self) -> bool:
+        """Whether the core has what `_load_each_device` could load.
+
+        MMCore may report the load that failed before it only afterwards, and
+        reading the core again would forget the devices that failed.
+        """
+        loaded = {d.name for d in self._model.devices if d not in self._failed}
+        return (
+            bool(self._failed)
+            and self._core.systemConfigurationFile() == self._model.config_file
+            and set(self._core.getLoadedDevices()) == {Keyword.CoreDevice, *loaded}
+        )
 
     def _on_core_property_changed(self, device: str, prop: str, _value: str) -> None:
         if device == Keyword.CoreDevice and prop in self._roles.ROLES:
@@ -442,9 +488,84 @@ class HardwareConfigWidget(QWidget):
         model = Microscope(config_file=config_file)
         # the available devices are listed below
         model.update_from_core(self._core, exclude=("available_devices",))
-        self._model = model
+        self._set_model(model)
         self._refresh_all()
         self._set_dirty(False)
+
+    def _set_model(self, model: Microscope) -> None:
+        self._model = model
+        # devices that are not loaded in the core, with the error
+        self._failed: dict[Device, str] = {}
+        # Core roles that no device fills since theirs failed
+        self._vacant_roles: dict[str, Device] = {}
+        # new labels, by the old one
+        self._renamed: dict[str, str] = {}
+
+    def _load_each_device(self, path: str) -> None:
+        """Load the devices of `path` that can be, unlike the core's all or nothing."""
+        core = self._core
+        # relative to the core's adapters otherwise, which it then found
+        if (file := Path(path).expanduser()).is_file():
+            path = str(file.resolve())
+        else:
+            path = core.systemConfigurationFile() or path
+        if hasattr(core, "isPyDevice") and "#py " in Path(path).read_text():
+            raise NotImplementedError("the model doesn't read Python devices")
+        model = Microscope(config_file=path)
+        model.load_config(path)
+
+        # the file has no types, and neither have the peripherals of a loaded hub
+        types = {
+            (d.library, d.adapter_name): d.device_type
+            for d in self._model.available_devices
+            if d.library_hub is None
+        }
+        self._clear_core()
+        self._set_model(model)
+        for dev in model.devices:
+            key = (dev.library, dev.adapter_name)
+            dev.device_type = types.get(key, dev.device_type)
+        order = {DeviceType.Serial: 0, DeviceType.Hub: 1}
+        for dev in sorted(model.devices, key=lambda d: order.get(d.device_type, 2)):
+            self._load_device(dev)
+
+        for group in (*model.config_groups.values(), model.pixel_size_group):
+            with _carry_on(f"define {group.name!r}"):
+                group.apply_to_core(core, then_update=False)
+        failed = {d.name: d for d in self._failed}
+        for prop in model.core_device.properties:
+            if prop.value in failed:
+                self._vacant_roles[prop.name] = failed[prop.value]
+            elif prop.value:
+                with _carry_on(f"set the Core {prop.name}"):
+                    core.setProperty(Keyword.CoreDevice, prop.name, prop.value)
+        startup = model.config_groups.get(CFGGroup.System)
+        if startup and (preset := startup.presets.get(CFGGroup.System_Startup)):
+            for setting in preset.settings:
+                with _carry_on(f"apply the startup setting {setting}"):
+                    core.setProperty(*setting)
+        with _carry_on("wait for the devices"):
+            core.waitForSystem()
+            core.updateSystemStateCache()
+
+        self._sync_roles()
+        self._refresh_all()
+        self._set_dirty(False)
+        core.events.systemConfigurationLoaded.emit()
+
+    def _clear_core(self) -> None:
+        core = self._core
+        with _carry_on("unload all devices"):
+            core.unloadAllDevices()
+        # these don't go with the devices
+        for group in core.getAvailableConfigGroups():
+            with _carry_on(f"delete config group {group!r}"):
+                core.deleteConfigGroup(group)
+        for pixel_config in core.getAvailablePixelSizeConfigs():
+            with _carry_on(f"delete pixel size config {pixel_config!r}"):
+                core.deletePixelSizeConfig(pixel_config)
+        with _carry_on("reset auto shutter"):
+            core.setAutoShutter(True)
 
     def _refresh_all(self) -> None:
         self._refresh_devices()
@@ -453,7 +574,10 @@ class HardwareConfigWidget(QWidget):
 
     def _refresh_devices(self) -> None:
         self._refresh_available()
-        self._installed.set_devices(self._model.devices)
+        self._refresh_installed()
+
+    def _refresh_installed(self) -> None:
+        self._installed.set_devices(self._model.devices, self._failed)
 
     def _refresh_available(self) -> None:
         self._available.set_devices(self._list_available())
@@ -492,7 +616,8 @@ class HardwareConfigWidget(QWidget):
 
     def _show_installed(self, dev: Device) -> None:
         port = self._device(dev.port) if dev.port else None
-        self._setup.show_installed(dev, port)
+        error = self._failed.get(dev, "")
+        self._setup.show_installed(dev, self._serial_devices(), port, error)
 
     def _taken_labels(self) -> set[str]:
         return {*(d.name for d in self._model.devices), *self._core.getLoadedDevices()}
@@ -500,6 +625,19 @@ class HardwareConfigWidget(QWidget):
     def _device(self, label: str) -> Device | None:
         """Return the installed device with this `label`, if any."""
         return next((d for d in self._model.devices if d.name == label), None)
+
+    def _serial_devices(self) -> list[Device]:
+        """Return the serial devices that can be used, installed or not."""
+        installed = [
+            d for d in self._model.devices if d.device_type is DeviceType.Serial
+        ]
+        adapters = {(d.library, d.adapter_name) for d in installed}
+        available = [
+            d
+            for d in self._model.available_serial_devices
+            if (d.library, d.adapter_name) not in adapters
+        ]
+        return [*(d for d in installed if d not in self._failed), *available]
 
     # ------------------------- Adding -------------------------
 
@@ -539,28 +677,23 @@ class HardwareConfigWidget(QWidget):
             self._finish_add()
 
     def _show_pending(self, dev: Device) -> None:
-        serial_devices = list(self._model.available_serial_devices)
-        self._setup.show_pending(dev, serial_devices, self._pending_port)
+        self._setup.show_pending(dev, self._serial_devices(), self._pending_port)
 
-    def _on_port_selected(self, name: str, library: str) -> None:
+    def _on_port_selected(self, prop: Property, name: str, library: str) -> None:
         """Load the chosen serial device so its settings can be configured.
 
         MMCore only accepts a *loaded* serial device as a "Port" value, so the
         port is loaded up front and initialized before the device that uses it.
         """
         if (dev := self._pending) is None:
+            self._change_port(prop, name, library)
             return
         self._unload_pending_port()
 
         if name and library:
             # another device may already be using it
             if (port := self._device(name)) is None:
-                port = Device(
-                    name=name,
-                    library=library,
-                    adapter_name=name,
-                    device_type=DeviceType.Serial,
-                )
+                port = _serial_device(name, library)
             try:
                 if name not in self._core.getLoadedDevices():
                     port.load(self._core)
@@ -571,6 +704,22 @@ class HardwareConfigWidget(QWidget):
 
         dev.port = name
         self._show_pending(dev)
+
+    def _change_port(self, prop: Property, name: str, library: str) -> None:
+        """Connect an installed device to another port, added if it's new."""
+        if (dev := self._device(prop.device_name)) is None:
+            return
+        if library and self._device(name) is None:
+            port = _serial_device(name, library)
+            if not self._load_device(port):
+                self._warn(f"Failed to open port {name!r}:\n\n{self._failed.pop(port)}")
+                self._show_installed(dev)
+                return
+            # before the device that uses it, also in the file
+            self._model.devices.insert(self._model.devices.index(dev), port)
+        self._on_property_changed(prop, name)
+        self._refresh_devices()
+        self._show_installed(dev)
 
     def _unload_pending_port(self) -> None:
         """Drop a provisionally-loaded port device."""
@@ -635,6 +784,10 @@ class HardwareConfigWidget(QWidget):
                 child.load(self._core)
                 # sets the parent, before initializing
                 child.apply_to_core(self._core)
+                if any(p.is_pre_init for p in child.properties):
+                    if not PeripheralSetupDialog(child, self).exec():
+                        child.unload(self._core)
+                        continue
                 self._initialize_device(child)
             except Exception as e:
                 failures[child.name] = str(e)
@@ -670,8 +823,11 @@ class HardwareConfigWidget(QWidget):
         doomed = [d for d in self._model.devices if d.parent_label == dev.name]
         for victim in (dev, *doomed):
             self._model.devices = [d for d in self._model.devices if d is not victim]
-            with _carry_on(f"unload {victim.name!r}"):
-                victim.unload(self._core)
+            if self._failed.pop(victim, None) is None:
+                with _carry_on(f"unload {victim.name!r}"):
+                    victim.unload(self._core)
+            self._pop_vacant_roles(victim)
+        self._update_presets()
         self._set_dirty(True)
         self._refresh_devices()
         self._sync_roles()
@@ -679,18 +835,72 @@ class HardwareConfigWidget(QWidget):
 
     # ------------------------- Editing -------------------------
 
-    @contextmanager
-    def _settings_kept(self, dev: Device) -> Iterator[None]:
-        """Restore what `dev` loses when it's unloaded and loaded again."""
-        roles = [role for role, *_ in CORE_ROLES if self._core_role(role) == dev.name]
+    def _load_device(self, dev: Device, label: str = "") -> bool:
+        """Load `dev` (again), with a new `label` if given, and initialize it.
+
+        It keeps its settings. Returns False if it failed: `dev` is then not loaded.
+        """
+        core = self._core
+        loaded = dev not in self._failed and dev.name in core.getLoadedDevices()
+        if loaded:
+            for role, *_ in CORE_ROLES:
+                if self._core_role(role) == dev.name:
+                    self._vacant_roles[role] = dev
         delay = dev.delay_ms
-        yield
-        # it may have been renamed
+        try:
+            if loaded:
+                dev.unload(core)
+            if label:
+                _relabel(dev, label)
+            dev.load(core)
+            dev.device_type = core.getDeviceType(dev.name)
+            if dev.parent_label:
+                core.setParentLabel(dev.name, dev.parent_label)
+            self._initialize_device(dev)
+        except Exception as e:
+            self._failed[dev] = str(e)
+            dev.delay_ms = delay
+            if dev.name in core.getLoadedDevices():
+                with _carry_on(f"unload {dev.name!r}"):
+                    dev.unload(core)
+            return False
+
+        self._failed.pop(dev, None)
         if dev.uses_delay:
             self._set_delay(dev, delay)
+        for role in self._pop_vacant_roles(dev):
+            if not self._core_role(role):
+                with _carry_on(f"set the Core {role} device"):
+                    core.setProperty(Keyword.CoreDevice, role, dev.name)
+        return True
+
+    def _pop_vacant_roles(self, dev: Device) -> list[str]:
+        roles = [role for role, d in self._vacant_roles.items() if d is dev]
         for role in roles:
-            with _carry_on(f"set the Core {role} device"):
-                self._core.setProperty(Keyword.CoreDevice, role, dev.name)
+            del self._vacant_roles[role]
+        return roles
+
+    def _retry_device(self, dev: Device) -> None:
+        """Load a device that failed to."""
+        if self._load_device(dev):
+            self.statusMessage.emit(f"Initialized {dev.name}")
+        else:
+            self._warn(f"Failed to initialize {dev.name!r}:\n\n{self._failed[dev]}")
+        self._refresh_devices()
+        self._sync_roles()
+        self._show_installed(dev)
+
+    def _update_presets(self) -> None:
+        """Make the presets follow the devices that were renamed or removed."""
+        labels = self._taken_labels()
+
+        def relabel(label: str) -> str | None:
+            # unless the old label was given to another device
+            new = label if label in labels else self._renamed.get(label)
+            return new if new in labels else None
+
+        with _carry_on("update the presets"):
+            relabel_presets(self._core, relabel)
 
     def _set_delay(self, dev: Device, delay_ms: float) -> None:
         dev.delay_ms = delay_ms
@@ -700,18 +910,21 @@ class HardwareConfigWidget(QWidget):
     def _on_property_changed(self, prop: Property, value: str) -> None:
         prop.value = value
         self._set_dirty(True)
-        if self._pending is not None:
-            return  # applied when the pending device is initialized
+        dev = self._device(prop.device_name)
+        if self._pending is not None or dev in self._failed:
+            return  # applied when the device is initialized
 
+        if prop.is_pre_init and dev is not None:
+            # Pre-init values only take effect on a fresh initialization, which
+            # also replaces the model's properties: `prop` may be an old one.
+            dev.set_property(prop.name, value)
+            if not self._load_device(dev):
+                self._warn(f"Failed to set {prop.name!r}:\n\n{self._failed[dev]}")
+                self._refresh_installed()
+                self._sync_roles()
+            return
         try:
-            if prop.is_pre_init and (dev := self._device(prop.device_name)):
-                # Pre-init values only take effect on a fresh initialization, which
-                # also replaces the model's properties: `prop` may be an old one.
-                dev.set_property(prop.name, value)
-                with self._settings_kept(dev):
-                    self._initialize_device(dev, reload=True)
-            else:
-                prop.apply_to_core(self._core)
+            prop.apply_to_core(self._core)
         except Exception as e:
             self._warn(f"Failed to set {prop.name!r}:\n\n{e}")
 
@@ -727,21 +940,10 @@ class HardwareConfigWidget(QWidget):
             self._show_installed(dev)
             return
 
-        try:
-            with self._settings_kept(dev):
-                with _carry_on(f"unload {dev.name!r}"):
-                    dev.unload(self._core)
-                dev.name = new_name
-                for prop in dev.properties:
-                    prop.device_name = new_name
-                dev.load(self._core)
-                if dev.parent_label:
-                    self._core.setParentLabel(dev.name, dev.parent_label)
-                self._initialize_device(dev)
-        except Exception as e:
-            self._warn(f"Failed to rename {old_name!r}:\n\n{e}")
-            self._reload("Reloading after failed rename…")
-            return
+        if dev in self._failed:
+            _relabel(dev, new_name)
+        elif not self._load_device(dev, new_name):
+            self._warn(f"Failed to rename {old_name!r}:\n\n{self._failed[dev]}")
 
         # peripherals point at their hub, and port users at their serial device
         for other in self._model.devices:
@@ -752,8 +954,13 @@ class HardwareConfigWidget(QWidget):
             if other.port == old_name:
                 other.port = new_name
 
+        for label, new in self._renamed.items():
+            if new == old_name:
+                self._renamed[label] = new_name
+        self._renamed[old_name] = new_name
+        self._update_presets()
         self._set_dirty(True)
-        self._installed.set_devices(self._model.devices)
+        self._refresh_installed()
         self._sync_roles()
         self._show_installed(dev)
         self.statusMessage.emit(f"Renamed {old_name} to {new_name}")
@@ -803,7 +1010,11 @@ class HardwareConfigWidget(QWidget):
     def _role_candidates(self) -> dict[str, list[str]]:
         """The installed devices that can fill each Core role."""
         return {
-            role: [d.name for d in self._model.devices if d.device_type is dev_type]
+            role: [
+                d.name
+                for d in self._model.devices
+                if d.device_type is dev_type and d not in self._failed
+            ]
             for role, _, dev_type in CORE_ROLES
         }
 
@@ -820,6 +1031,8 @@ class HardwareConfigWidget(QWidget):
         same "last of its type" rule is what reloading the saved file would do.
         """
         for role, labels in self._role_candidates().items():
+            if role in self._vacant_roles:
+                continue  # until its device is fixed, or another one chosen
             if labels and self._core_role(role) not in labels:
                 with _carry_on(f"set the Core {role} device"):
                     self._core.setProperty(Keyword.CoreDevice, role, labels[-1])
@@ -832,6 +1045,7 @@ class HardwareConfigWidget(QWidget):
             self._warn(f"Failed to set {role}:\n\n{e}")
             self._refresh_roles()
             return
+        self._vacant_roles.pop(role, None)
         self._set_dirty(True)
         if role == self._roles.AUTO_SHUTTER:
             state = "Enabled" if label == "1" else "Disabled"

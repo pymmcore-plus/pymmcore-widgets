@@ -1,0 +1,116 @@
+"""Update of the presets that refer to devices that were renamed or removed."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from pymmcore_plus import Keyword
+from pymmcore_plus.model import ConfigGroup, PixelSizeGroup
+
+from pymmcore_widgets._util import block_core
+
+from ._panes import CORE_ROLES
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from pymmcore_plus import CMMCorePlus
+    from pymmcore_plus.model import Setting
+
+ROLES = frozenset(role for role, *_ in CORE_ROLES)
+
+
+def relabel_presets(core: CMMCorePlus, relabel: Callable[[str], str | None]) -> None:
+    """Replace the device labels in the core's config groups and pixel sizes.
+
+    `relabel` returns the label that replaces the one it's given, or None to drop
+    its settings. A preset or a group left without settings is deleted.
+    """
+    _relabel_groups(core, relabel)
+    _relabel_pixel_sizes(core, relabel)
+
+
+def _relabel_groups(core: CMMCorePlus, relabel: Callable[[str], str | None]) -> None:
+    current = {
+        name: {preset.name: preset.settings for preset in group.presets.values()}
+        for name, group in ConfigGroup.all_config_groups(core).items()
+    }
+    edited = {
+        group: {name: _relabelled(s, relabel) for name, s in presets.items()}
+        for group, presets in current.items()
+    }
+    deleted = {
+        group
+        for group, presets in current.items()
+        if any(presets.values()) and not any(edited[group].values())
+    }
+    for presets in edited.values():
+        for name, settings in presets.items():
+            # MMCore refuses a channel group that doesn't exist
+            presets[name] = [
+                s
+                for s in settings
+                if s[:2] != (Keyword.CoreDevice, Keyword.CoreChannelGroup)
+                or s.property_value not in deleted
+            ]
+
+    events = core.events
+    emptied: list[tuple[str, str]] = []
+    redefined: dict[str, tuple[str, Setting]] = {}
+    # only tell about the result: other widgets react to each change
+    with block_core(events):
+        for group, presets in current.items():
+            if group in deleted:
+                core.deleteConfigGroup(group)
+                continue
+            for name, before in presets.items():
+                if (settings := edited[group][name]) == before:
+                    continue
+                core.deleteConfig(group, name)
+                for setting in settings:
+                    core.defineConfig(group, name, *setting)
+                if settings:
+                    redefined[group] = (name, settings[-1])
+                else:
+                    emptied.append((group, name))
+
+    for group in deleted:
+        events.configGroupDeleted.emit(group)
+    for group, name in emptied:
+        events.configDeleted.emit(group, name)
+    for group, (name, setting) in redefined.items():
+        events.configDefined.emit(group, name, *setting)
+
+
+def _relabel_pixel_sizes(
+    core: CMMCorePlus, relabel: Callable[[str], str | None]
+) -> None:
+    changed = []
+    for preset in PixelSizeGroup.create_from_core(core).presets.values():
+        if (settings := _relabelled(preset.settings, relabel)) != preset.settings:
+            preset.settings = settings
+            changed.append(preset)
+    if not changed:
+        return
+    with block_core(core.events):
+        for preset in changed:
+            core.deletePixelSizeConfig(preset.name)
+        kept = {preset.name: preset for preset in changed if preset.settings}
+        PixelSizeGroup(presets=kept).apply_to_core(core, then_update=False)
+    core.events.pixelSizeChanged.emit(core.getPixelSizeUm())
+
+
+def _relabelled(
+    settings: Iterable[Setting], relabel: Callable[[str], str | None]
+) -> list[Setting]:
+    """Return `settings` with their labels replaced, without the dropped ones."""
+    result: list[Setting] = []
+    for s in settings:
+        # the value of a Core role is a label too
+        is_role = s.device_name == Keyword.CoreDevice and s.property_name in ROLES
+        field = "property_value" if is_role else "device_name"
+        if not (label := getattr(s, field)):  # a role that nothing fills
+            result.append(s)
+        elif (new := relabel(label)) is not None:
+            result.append(s._replace(**{field: new}))
+    return result

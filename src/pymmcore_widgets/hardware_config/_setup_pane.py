@@ -27,7 +27,7 @@ from qtpy.QtWidgets import (
 
 from pymmcore_widgets._util import use_combo_row_height
 
-from ._panes import set_button_icon
+from ._panes import WARNING_COLOR, set_button_icon
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -95,7 +95,9 @@ class DeviceSetupPane(QGroupBox):
     renameRequested = Signal(object, str)  # (Device, new label)
     stateLabelChanged = Signal(object, int, str)  # (Device, state, new label)
     focusDirectionChanged = Signal(object, object)  # (Device, FocusDirection)
-    portSelected = Signal(str, str)  # (serial adapter name, library)
+    # ("Port" property, label of the serial device, its library)
+    portSelected = Signal(object, str, str)
+    initializeRequested = Signal(object)  # installed device that failed to load
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -178,15 +180,25 @@ class DeviceSetupPane(QGroupBox):
 
         self._body_layout.addStretch()
         self._body_layout.addLayout(row)
+        confirm.setDefault(True)  # of the dialog it's now in, if any
 
-    def show_installed(self, dev: Device, port_device: Device | None = None) -> None:
+    def show_installed(
+        self,
+        dev: Device,
+        serial_devices: Sequence[Device] = (),
+        port_device: Device | None = None,
+        error: str = "",
+    ) -> None:
         """An installed device is selected: show the settings it is set up with.
 
-        Those are not the runtime properties shown by a property browser.
+        Those are not the runtime properties shown by a property browser. If the
+        device failed to load with an `error`, only what may fix it is shown.
         """
         self._reset(dev.name)
         self._add_info(dev)
         self._add_description(dev.description)
+        if error:
+            self._add_error(error)
 
         label_edit = QLineEdit(dev.name)
 
@@ -199,11 +211,21 @@ class DeviceSetupPane(QGroupBox):
 
         if setup_props := [p for p in dev.properties if p.is_pre_init]:
             self._add_section("Setup properties")
-            self._add_properties(setup_props)
+            self._add_properties(setup_props, serial_devices)
         else:
             none_lbl = QLabel("No setup properties required.")
             none_lbl.setEnabled(False)
             self._body_layout.addWidget(none_lbl)
+
+        if error:
+            self._add_port_properties(port_device)
+            self._body_layout.addStretch()
+            self._add_button(
+                "Initialize",
+                lambda: self.initializeRequested.emit(dev),
+                "material-symbols:refresh-rounded",
+            )
+            return
 
         # positions that can be given names, e.g. "10X" and "20X" for a turret
         if dev.device_type == DeviceType.StateDevice and dev.labels:
@@ -240,8 +262,14 @@ class DeviceSetupPane(QGroupBox):
         _clear_layout(self._body_layout)
         self._add_btn = None
 
-    def _add_button(self, text: str, callback: Callable[[], None]) -> None:
+    def _add_button(
+        self,
+        text: str,
+        callback: Callable[[], None],
+        icon: str = "material-symbols:add-link-rounded",
+    ) -> None:
         self._add_btn = QPushButton(text)
+        self._add_btn_icon = icon
         self._add_btn.setProperty("variant", "primary")
         self._add_btn.clicked.connect(callback)
         self._body_layout.addWidget(self._add_btn)
@@ -249,8 +277,7 @@ class DeviceSetupPane(QGroupBox):
 
     def _update_icon(self) -> None:
         if (button := self._add_btn) is not None:
-            icon = "material-symbols:add-link-rounded"
-            set_button_icon(button, icon, self.palette())
+            set_button_icon(button, self._add_btn_icon, self.palette())
 
     def changeEvent(self, a0: QEvent | None) -> None:
         super().changeEvent(a0)
@@ -292,6 +319,13 @@ class DeviceSetupPane(QGroupBox):
         desc.setWordWrap(True)
         desc.setEnabled(False)
         self._body_layout.addWidget(desc)
+
+    def _add_error(self, error: str) -> None:
+        label = QLabel(f"This device failed to load:\n{error}")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setStyleSheet(f"color: {WARNING_COLOR};")
+        self._body_layout.addWidget(label)
 
     def _add_state_labels(self, dev: Device) -> None:
         """Editable State/Label table for a state device."""
@@ -367,12 +401,13 @@ class DeviceSetupPane(QGroupBox):
         combo = QComboBox()
         combo.addItem("", "")
         for dev in serial_devices:
-            combo.addItem(dev.adapter_name, dev.library)
-        if prop.value:
-            combo.setCurrentText(str(prop.value))
+            combo.addItem(dev.name, dev.library)
+        if combo.findText(prop.value) < 0:  # not available here
+            combo.addItem(prop.value, "")
+        combo.setCurrentText(prop.value)
         combo.currentIndexChanged.connect(
             lambda _: self.portSelected.emit(
-                combo.currentText(), combo.currentData() or ""
+                prop, combo.currentText(), combo.currentData()
             )
         )
         return combo

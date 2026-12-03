@@ -43,6 +43,9 @@ CORE_ROLES: tuple[tuple[str, str, DeviceType], ...] = (
     (Keyword.CoreImageProcessor.value, "Image Processor", DeviceType.ImageProcessor),
 )
 
+WARNING_ICON = "mdi:alert-circle-outline"
+WARNING_COLOR = "orange"
+
 
 def set_button_icon(button: QPushButton, key: str, palette: QPalette) -> None:
     """Draw the icon `key` on `button`, in the text color of `palette`."""
@@ -258,18 +261,26 @@ class InstalledDevicesPane(QGroupBox):
         layout.addWidget(self._table, 1)
         layout.addLayout(bottom)
 
-    def set_devices(self, devices: Sequence[Device]) -> None:
-        """Show `devices`, keeping the selected label selected."""
+    def set_devices(
+        self, devices: Sequence[Device], errors: Mapping[Device, str]
+    ) -> None:
+        """Show `devices`, keeping the selected label selected.
+
+        A device in `errors` is shown with its error.
+        """
         selected = getattr(self._table.selected_object(), "name", None)
         self._table.setRowCount(0)
         for dev in devices:
             self._table.add_row(
                 (dev.name, dev.adapter_name, dev.device_type.name),
                 dev,
-                dev.description,
+                errors.get(dev, dev.description),
             )
+            row = self._table.rowCount() - 1
+            if dev in errors and (item := self._table.item(row, 0)):
+                item.setIcon(QIconifyIcon(WARNING_ICON, color=WARNING_COLOR))
             if dev.name == selected:
-                self._table.selectRow(self._table.rowCount() - 1)
+                self._table.selectRow(row)
 
     def clear_selection(self) -> None:
         """Deselect whatever row is currently selected, if any."""

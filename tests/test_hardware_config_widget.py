@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
@@ -30,14 +31,16 @@ from pymmcore_widgets.hardware_config._panes import (
     AvailableDevicesPane,
     unique_label,
 )
-from pymmcore_widgets.hardware_config._peripherals import PeripheralsDialog
+from pymmcore_widgets.hardware_config._peripherals import (
+    PeripheralsDialog,
+    PeripheralSetupDialog,
+)
 from pymmcore_widgets.hardware_config._setup_pane import DeviceSetupPane
 
 from .conftest import TEST_CONFIG
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from pytestqt.qtbot import QtBot
 
@@ -58,6 +61,15 @@ def wdg(global_mmcore: CMMCorePlus, qtbot: QtBot) -> HardwareConfigWidget:
 def warning() -> Iterator[Mock]:
     """Record the warnings, which would otherwise wait for the user."""
     with patch.object(QMessageBox, "warning") as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+def peripheral_setup() -> Iterator[Mock]:
+    """Accept the pre-init properties of each peripheral without asking."""
+    mock = Mock(return_value=QDialog.DialogCode.Accepted)
+    # a function, to be given the dialog
+    with patch.object(PeripheralSetupDialog, "exec", lambda dialog: mock(dialog)):
         yield mock
 
 
@@ -345,6 +357,76 @@ def test_remove_device(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) ->
     assert wdg.isDirty()
 
 
+def _presets_of(core: CMMCorePlus, label: str) -> set[str]:
+    """Return the groups and pixel sizes with a setting of the device `label`."""
+    settings = [
+        (group, setting)
+        for group in core.getAvailableConfigGroups()
+        for preset in core.getAvailableConfigs(group)
+        for setting in core.getConfigData(group, preset)
+    ]
+    settings += [
+        (preset, setting)
+        for preset in core.getAvailablePixelSizeConfigs()
+        for setting in core.getPixelSizeConfigData(preset)
+    ]
+    return {
+        name
+        for name, (device, _, value) in settings
+        if device == label or (device == "Core" and value == label)
+    }
+
+
+def _reload(cfg: Path) -> CMMCorePlus:
+    core = CMMCorePlus()
+    core.loadSystemConfiguration(str(cfg))
+    return core
+
+
+def test_removing_a_device_removes_it_from_the_presets(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
+) -> None:
+    global_mmcore.defineConfig("Roles", "A", "Core", "Shutter", "Shutter")
+    global_mmcore.defineConfig("Roles", "A", "Camera", "Binning", "2")
+    global_mmcore.defineConfig("Roles", "B", "Shutter", "State", "1")
+    assert "Objective" in global_mmcore.getAvailableConfigGroups()
+    assert global_mmcore.getAvailablePixelSizeConfigs()
+
+    events = global_mmcore.events
+    deleted, removed = [], []
+    events.configGroupDeleted.connect(lambda group: deleted.append(group))
+    events.configDeleted.connect(lambda group, preset: removed.append((group, preset)))
+
+    wdg._on_remove_requested(wdg.model.get_device("Objective"))
+    assert deleted == ["Objective"]
+    assert "Objective" not in global_mmcore.getAvailableConfigGroups()
+    assert not global_mmcore.getAvailablePixelSizeConfigs()
+    assert not _presets_of(global_mmcore, "Objective")
+
+    wdg._on_remove_requested(wdg.model.get_device("Shutter"))
+    assert removed == [("Roles", "B")]
+    assert not _presets_of(global_mmcore, "Shutter")
+    assert global_mmcore.getAvailableConfigs("Roles") == ("A",)
+
+    cfg = tmp_path / "removed.cfg"
+    assert wdg.saveTo(str(cfg))
+    _reload(cfg)
+
+
+def test_removing_the_channel_devices_removes_the_channel_group(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
+) -> None:
+    """MMCore fails to load a channel group that doesn't exist."""
+    global_mmcore.defineConfig("Only", "A", "Dichroic", "State", "1")
+    global_mmcore.defineConfig("System", "Startup", "Core", "ChannelGroup", "Only")
+    wdg._on_remove_requested(wdg.model.get_device("Dichroic"))
+    assert "Only" not in global_mmcore.getAvailableConfigGroups()
+    cfg = tmp_path / "removed.cfg"
+    assert wdg.saveTo(str(cfg))
+    assert "Only" not in cfg.read_text()
+    _reload(cfg)
+
+
 def test_adding_and_removing_devices_fills_the_roles(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
 ) -> None:
@@ -396,6 +478,7 @@ def test_failed_property_change(wdg: HardwareConfigWidget, warning: Mock) -> Non
     with patch.object(wdg, "_initialize_device", side_effect=RuntimeError("no")):
         wdg._setup.propertyChanged.emit(prop, "5000")
     warning.assert_called_once()
+    assert wdg._failed[wdg.model.get_device("Camera")] == "no"
 
 
 @pytest.mark.parametrize("label", ["Camera", "XY", "Z", "Objective", "DHub"])
@@ -539,6 +622,54 @@ def test_failed_peripherals_are_listed(
     assert set(global_mmcore.getLoadedDevices()) - {"Core"} == set(before)
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_peripherals_are_set_up_before_they_are_initialized(
+    wdg: HardwareConfigWidget,
+    global_mmcore: CMMCorePlus,
+    peripheral_setup: Mock,
+    warning: Mock,
+    qtbot: QtBot,
+    accept: bool,
+) -> None:
+    def choose(dialog: PeripheralsDialog) -> int:
+        for row in range(dialog._table.rowCount()):
+            if dialog._table.item(row, 1).text() in ("DCam", "DShutter"):
+                dialog._table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+        return QDialog.DialogCode.Accepted
+
+    def set_up(dialog: PeripheralSetupDialog) -> int:
+        qtbot.addWidget(dialog)
+        label = dialog._setup.title()
+        assert label == "DCam"  # the only one with pre-init properties
+        assert global_mmcore.getParentLabel(label) == "DHub"
+        edit = next(
+            e
+            for e in dialog._setup.findChildren(QLineEdit)
+            if e.text().startswith("10000")
+        )
+        edit.setText("5000")
+        edit.editingFinished.emit()
+        dialog.show()
+        assert _button(dialog, "Finish").isDefault()
+        _button(dialog, "Finish" if accept else "Cancel").click()
+        return dialog.result()
+
+    for label in ("Camera", "Shutter"):
+        wdg._on_remove_requested(wdg.model.get_device(label))
+    peripheral_setup.side_effect = set_up
+    with patch.object(PeripheralsDialog, "exec", choose):
+        wdg._add_peripherals(wdg.model.get_device("DHub"))
+    peripheral_setup.assert_called_once()
+    warning.assert_not_called()
+
+    assert "DShutter" in _installed_labels(wdg)
+    assert ("DCam" in _installed_labels(wdg)) is accept
+    assert ("DCam" in global_mmcore.getLoadedDevices()) is accept
+    if accept:
+        value = global_mmcore.getProperty("DCam", "MaximumExposureMs")
+        assert float(value) == 5000
+
+
 def test_hub_without_peripherals(wdg: HardwareConfigWidget, warning: Mock) -> None:
     with patch.object(Device, "available_peripherals", return_value=[]):
         wdg._add_peripherals(wdg.model.get_device("DHub"))
@@ -661,7 +792,8 @@ def test_port_in_use_can_be_shared(
 
 def test_failed_ports(with_port: HardwareConfigWidget, warning: Mock) -> None:
     wdg = with_port
-    wdg._on_port_selected("NoSuchPort", PORT.library)
+    port = wdg._pending.get_property("Port")
+    wdg._on_port_selected(port, "NoSuchPort", PORT.library)
     assert "Failed to open port" in warning.call_args.args[2]
     assert wdg._pending_port is None
 
@@ -670,6 +802,63 @@ def test_failed_ports(with_port: HardwareConfigWidget, warning: Mock) -> None:
         wdg._finish_add()
     assert "Failed to initialize port" in warning.call_args.args[2]
     assert wdg._pending is not None
+
+
+@pytest.fixture
+def connected(wdg: HardwareConfigWidget) -> Iterator[HardwareConfigWidget]:
+    """A widget with an available port, and "Camera" with a missing one."""
+    # reading the camera again would drop its property, which the core has not
+    with (
+        patch.object(Microscope, "available_serial_devices", [PORT]),
+        patch.object(wdg, "_initialize_device"),
+    ):
+        wdg.model.get_device("Camera").properties.append(
+            _PortProperty("Camera", "Port", "COM4", is_pre_init=True)
+        )
+        _select_installed(wdg, "Camera")
+        yield wdg
+
+
+def test_change_the_port_of_an_installed_device(
+    connected: HardwareConfigWidget, warning: Mock
+) -> None:
+    wdg = connected
+    camera = wdg.model.get_device("Camera")
+    shown = [c.currentText() for c in wdg._setup.findChildren(QComboBox)]
+    assert "COM4" in shown  # though it's not available
+
+    _choose_port(wdg, PORT.name)
+    assert camera.port == PORT.name
+    labels = _installed_labels(wdg)
+    assert labels.index(PORT.name) == labels.index("Camera") - 1
+    assert wdg.isDirty()
+    texts = [label.text() for label in wdg._setup.findChildren(QLabel)]
+    assert f"Serial port — {PORT.name}" in texts
+
+    # it's added once
+    _choose_port(wdg, "")
+    assert camera.port == ""
+    _choose_port(wdg, PORT.name)
+    assert _installed_labels(wdg).count(PORT.name) == 1
+    warning.assert_not_called()
+
+
+def test_failed_change_of_port(connected: HardwareConfigWidget, warning: Mock) -> None:
+    before = _installed_labels(connected)
+    with patch.object(Device, "load", side_effect=RuntimeError("no")):
+        _choose_port(connected, PORT.name)
+    assert "Failed to open port" in warning.call_args.args[2]
+    assert connected.model.get_device("Camera").port == "COM4"
+    assert _installed_labels(connected) == before
+    assert not connected._failed
+
+
+def test_renamed_port_is_offered_once(with_port: HardwareConfigWidget) -> None:
+    port = PORT.replace(name="MyPort")
+    with_port.model.devices.append(port)
+    assert with_port._serial_devices() == [port]
+    with_port._failed[port] = "no"
+    assert not with_port._serial_devices()
 
 
 # ---------------------------- renaming ----------------------------
@@ -721,6 +910,46 @@ def test_renaming_updates_the_references(
     assert camera.port == "Hub"
 
 
+def test_renaming_updates_the_presets(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
+) -> None:
+    core = global_mmcore
+    core.defineConfig("Roles", "A", "Core", "Shutter", "Shutter")
+    assert _presets_of(core, "Shutter") == {"Roles"}
+    pixel_sizes = {p: core.getPixelSizeUmByID(p) for p in ("Res10x", "Res20x")}
+    presets = {label: _presets_of(core, label) for label in ("Objective", "Shutter")}
+    objective = [tuple(s) for s in core.getConfigData("Objective", "10X")]
+
+    defined = []
+    core.events.configDefined.connect(lambda group, *_: defined.append(group))
+    _rename(wdg, "Shutter", "Lamp")
+    assert defined == ["Roles"]
+    _rename(wdg, "Objective", "Turret")
+    _rename(wdg, "Turret", "Nosepiece")
+    assert _presets_of(core, "Nosepiece") | {"Objective"} == presets["Objective"]
+    assert _presets_of(core, "Lamp") == presets["Shutter"]
+    renamed = [tuple(s) for s in core.getConfigData("Objective", "10X")]
+    assert renamed == [("Nosepiece", *setting) for _, *setting in objective]
+    assert {p: core.getPixelSizeUmByID(p) for p in pixel_sizes} == pixel_sizes
+
+    # an editor of presets may define the old ones again
+    core.defineConfig("Objective", "10X", "Objective", "State", "1")
+    cfg = tmp_path / "renamed.cfg"
+    assert wdg.saveTo(str(cfg))
+    assert _reload(cfg).getPixelSizeUmByID("Res10x") == pixel_sizes["Res10x"]
+    assert "Objective,State" not in cfg.read_text()
+
+
+def test_renaming_does_not_take_the_presets_of_another_device(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    _rename(wdg, "Objective", "Turret")
+    _add(wdg, "DObjective", "Objective")
+    global_mmcore.defineConfig("New", "A", "Objective", "State", "1")
+    _rename(wdg, "Z", "Focus")
+    assert _presets_of(global_mmcore, "Objective") >= {"New"}
+
+
 def test_rename_to_a_label_in_use(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
 ) -> None:
@@ -730,14 +959,181 @@ def test_rename_to_a_label_in_use(
     assert "Z" in _installed_labels(wdg)
 
 
-def test_failed_rename_follows_the_core(
+def test_failed_rename_can_be_retried(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
 ) -> None:
+    assert global_mmcore.getFocusDevice() == "Z"
     with patch.object(Device, "load", side_effect=RuntimeError("no")):
         _rename(wdg, "Z", "Focus")
     warning.assert_called_once()
-    loaded = [d for d in global_mmcore.getLoadedDevices() if d != "Core"]
-    assert _installed_labels(wdg) == loaded
+    assert "Focus" in _installed_labels(wdg)
+    assert "Focus" not in global_mmcore.getLoadedDevices()
+    assert wdg.isDirty()
+
+    _initialize(wdg)
+    assert global_mmcore.getFocusDevice() == "Focus"
+    assert global_mmcore.getParentLabel("Focus") == "DHub"
+
+
+# ---------------------------- devices that fail to load ----------------------------
+
+
+def _initialize(wdg: HardwareConfigWidget) -> None:
+    _delete_old_widgets()
+    _button(wdg._setup, "Initialize").click()
+
+
+@pytest.fixture
+def broken(tmp_path: Path) -> Path:
+    """A configuration whose camera and wheel are of adapters that don't exist."""
+    cfg = tmp_path / "broken.cfg"
+    text = Path(TEST_CONFIG).read_text()
+    for device in ("Camera,DemoCamera,DCam", "Dichroic,DemoCamera,DWheel"):
+        assert f"Device,{device}" in text
+        text = text.replace(f"Device,{device}", f"Device,{device}-missing")
+    init = "Property,Core,Initialize,1"
+    setup = "Property,Camera,MaximumExposureMs,5000"
+    text = text.replace(init, f"{setup}\n{init}\nDelay,Dichroic,12.0")
+    cfg.write_text(text)
+    return cfg
+
+
+def test_load_what_can_be(
+    wdg: HardwareConfigWidget,
+    global_mmcore: CMMCorePlus,
+    broken: Path,
+    warning: Mock,
+    qtbot: QtBot,
+) -> None:
+    core = global_mmcore
+    devices = _installed_labels(wdg)
+    groups = core.getAvailableConfigGroups()
+    # the core reports the load that failed, maybe only later
+    loaded = []
+    core.events.systemConfigurationLoaded.connect(lambda: loaded.append(True))
+    assert wdg.loadFile(str(broken))
+    assert loaded
+    qtbot.wait(50)
+
+    message = warning.call_args.args[2]
+    assert "Camera: " in message and "Dichroic: " in message
+    assert [d.name for d in wdg._failed] == ["Camera", "Dichroic"]
+    assert set(_installed_labels(wdg)) == set(devices)
+    assert set(core.getLoadedDevices()) == {"Core", *devices} - {"Camera", "Dichroic"}
+    table = wdg._installed._table
+    icons = [not table.item(r, 0).icon().isNull() for r in range(table.rowCount())]
+    assert icons.count(True) == 2
+    assert not wdg.isDirty()
+    assert wdg.model.config_file == str(broken.resolve())
+
+    # the rest of the configuration
+    assert core.getAvailableConfigGroups() == groups
+    assert core.getAvailablePixelSizeConfigs()
+    assert core.getParentLabel("Z1") == "DHub1"
+    assert core.getStateLabels("Emission")[0] != "State-0"
+    assert core.getFocusDevice() == "Z"
+    assert core.getChannelGroup() == "Channel"
+    assert wdg._roles._combos["Camera"].currentText() == "(none)"
+
+
+def _saved_lines(wdg: HardwareConfigWidget, cfg: Path) -> set[str]:
+    assert wdg.saveTo(str(cfg))
+    return {line for line in cfg.read_text().splitlines() if line}
+
+
+def test_failed_devices_are_saved(
+    wdg: HardwareConfigWidget, broken: Path, tmp_path: Path
+) -> None:
+    wdg.loadFile(str(broken))
+    lines = _saved_lines(wdg, tmp_path / "saved.cfg")
+    kept = {
+        line
+        for line in broken.read_text().splitlines()
+        if ",Camera," in line or ",Dichroic," in line
+    }
+    assert kept - lines == set()
+
+
+def test_failed_device_can_be_fixed(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path, warning: Mock
+) -> None:
+    wdg.loadFile(str(broken))
+    warning.reset_mock()
+    _select_installed(wdg, "Camera")
+    camera = wdg.model.get_device("Camera")
+    # without the settings that need the device
+    assert not wdg._setup.findChildren(QDoubleSpinBox)
+
+    _initialize(wdg)
+    warning.assert_called_once()
+    assert camera in wdg._failed
+
+    # changes apply once it's initialized
+    prop = camera.get_property("MaximumExposureMs")
+    wdg._setup.propertyChanged.emit(prop, "6000")
+    assert wdg.isDirty()
+    warning.assert_called_once()
+    _rename(wdg, "Camera", "Cam")
+    assert camera in wdg._failed
+    assert "Cam" in {d.name for d in wdg._vacant_roles.values()}
+
+    camera.adapter_name = "DCam"
+    _initialize(wdg)
+    assert camera not in wdg._failed
+    assert global_mmcore.getCameraDevice() == "Cam"
+    assert float(global_mmcore.getProperty("Cam", "MaximumExposureMs")) == 6000
+    assert global_mmcore.getParentLabel("Cam") == "DHub"
+
+    wheel = wdg.model.get_device("Dichroic")
+    wheel.adapter_name = "DWheel"
+    _select_installed(wdg, "Dichroic")
+    _initialize(wdg)
+    assert global_mmcore.getStateLabel("Dichroic")
+    assert "400DCLP" in global_mmcore.getStateLabels("Dichroic")
+    assert wheel.delay_ms == 12
+    assert not wdg._failed
+    warning.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["remove", "other"])
+def test_role_of_a_failed_device(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path, action: str
+) -> None:
+    wdg.loadFile(str(broken))
+    _add(wdg, "DCam", "Cam2")
+    assert global_mmcore.getCameraDevice() == ""  # kept for the one that failed
+    if action == "remove":
+        wdg._on_remove_requested(wdg.model.get_device("Camera"))
+    else:
+        wdg._on_role_changed("Camera", "Cam2")
+    assert global_mmcore.getCameraDevice() == "Cam2"
+    assert not wdg._vacant_roles
+
+
+def test_failed_hardware_is_forgotten_with_the_configuration(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path
+) -> None:
+    wdg.loadFile(str(broken))
+    global_mmcore.loadSystemConfiguration(TEST_CONFIG)
+    wdg.reloadModel()
+    assert not wdg._failed and not wdg._vacant_roles
+    assert global_mmcore.getCameraDevice() == "Camera"
+
+
+@pytest.mark.parametrize("text", ["Device,Camera", "Device,A,B,C\n#py pyDevice,D,E,F"])
+def test_load_of_something_else(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path, text: str
+) -> None:
+    """The widget then shows what the core has, which is nothing."""
+    path = tmp_path / "other.cfg"
+    path.write_text(text)
+    # as if it could load the Python devices, which the model can't
+    global_mmcore.isPyDevice = lambda label: False
+    with pytest.raises(OSError):
+        wdg.loadFile(str(path))
+    assert not _installed_labels(wdg)
+    assert global_mmcore.getLoadedDevices() == ("Core",)
+    assert not wdg.model.config_file
 
 
 # ---------------------------- other settings ----------------------------
@@ -1214,7 +1610,7 @@ def test_initialize_hook(app: _App) -> None:
 
     prop = app.model.get_device("Cam2").get_property("MaximumExposureMs")
     app._setup.propertyChanged.emit(prop, "5000")
-    assert initialized() == [("initialize", "Cam2", True)]
+    assert initialized() == [("initialize", "Cam2", False)]
 
     _rename(app, "Cam2", "Cam3")
     assert initialized() == [("initialize", "Cam3", False)]
