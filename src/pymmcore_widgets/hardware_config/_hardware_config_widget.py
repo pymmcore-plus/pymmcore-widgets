@@ -956,20 +956,9 @@ class HardwareConfigWidget(QWidget):
         It keeps its settings. Returns False if it failed: `dev` is then not loaded.
         """
         core = self._core
-        loaded = dev not in self._failed and dev.name in core.getLoadedDevices()
-        if loaded:
-            for role, *_ in CORE_ROLES:
-                if self._core_role(role) == dev.name:
-                    self._vacant_roles[role] = dev
         delay = dev.delay_ms
         try:
-            if loaded:
-                # not those of when it was read, which loading would set again
-                for prop in dev.properties:
-                    if not prop.is_pre_init:
-                        with _carry_on(f"read {prop.name!r} of {dev.name!r}"):
-                            prop.value = core.getProperty(dev.name, prop.name)
-                dev.unload(core)
+            self._unload_device(dev)
             if label:
                 _relabel(dev, label)
             dev.load(core)
@@ -994,6 +983,48 @@ class HardwareConfigWidget(QWidget):
                     core.setProperty(Keyword.CoreDevice, role, dev.name)
         return True
 
+    def _unload_device(self, dev: Device) -> None:
+        """Unload `dev`, if it's loaded, to load it again as it is now."""
+        core = self._core
+        if dev in self._failed or dev.name not in core.getLoadedDevices():
+            return
+        for role, *_ in CORE_ROLES:
+            if self._core_role(role) == dev.name:
+                self._vacant_roles[role] = dev
+        # not those of when it was read, which loading would set again
+        for prop in dev.properties:
+            if not prop.is_pre_init:
+                with _carry_on(f"read {prop.name!r} of {dev.name!r}"):
+                    prop.value = core.getProperty(dev.name, prop.name)
+        dev.unload(core)
+
+    def _reload_device(self, dev: Device, label: str = "") -> list[str]:
+        """Load `dev` as `_load_device` does, with its peripherals if it's a hub.
+
+        They would otherwise keep using the hub they were initialized with. Returns
+        what failed: without the hub, they are not loaded.
+        """
+        retry = dev in self._failed
+        peripherals = [
+            d
+            for d in self._model.devices
+            if d.parent_label == dev.name and (retry or d not in self._failed)
+        ]
+        for d in peripherals:  # they may need the hub to shut down
+            with _carry_on(f"unload {d.name!r}"):
+                self._unload_device(d)
+
+        loaded = self._load_device(dev, label)
+        errors = [] if loaded else [f"{dev.name!r}: {self._failed[dev]}"]
+        for d in peripherals:
+            d.parent_label = dev.name
+            if not loaded:
+                # MMCore would initialize it, with no hub
+                self._failed[d] = f"Its hub, {dev.name!r}, failed to initialize."
+            elif not self._load_device(d):
+                errors.append(f"{d.name!r}: {self._failed[d]}")
+        return errors
+
     def _pop_vacant_roles(self, dev: Device) -> list[str]:
         roles = [role for role, d in self._vacant_roles.items() if d is dev]
         for role in roles:
@@ -1002,7 +1033,7 @@ class HardwareConfigWidget(QWidget):
 
     def _retry_device(self, dev: Device) -> None:
         """Load a device that failed to."""
-        loaded = self._load_device(dev)
+        errors = self._reload_device(dev)
         self._refresh_devices()
         self._sync_roles()
         if self._dirty:
@@ -1010,10 +1041,10 @@ class HardwareConfigWidget(QWidget):
         else:
             self._mark_clean()  # loading what is in the file is no edit
         self._show_installed(dev)
-        if loaded:
-            self.statusMessage.emit(f"Initialized {dev.name}")
+        if errors:
+            self._warn("Failed to initialize:\n\n" + "\n\n".join(errors))
         else:
-            self._warn(f"Failed to initialize {dev.name!r}:\n\n{self._failed[dev]}")
+            self.statusMessage.emit(f"Initialized {dev.name}")
 
     def _update_presets(self) -> None:
         """Make the presets follow the devices that were renamed or removed."""
@@ -1043,10 +1074,10 @@ class HardwareConfigWidget(QWidget):
             # Pre-init values only take effect on a fresh initialization, which
             # also replaces the model's properties: `prop` may be an old one.
             dev.set_property(prop.name, value)
-            loaded = self._load_device(dev)
+            errors = self._reload_device(dev)
             self._update_dirty()
-            if not loaded:
-                self._warn(f"Failed to set {prop.name!r}:\n\n{self._failed[dev]}")
+            if errors:
+                self._warn(f"Failed to set {prop.name!r}:\n\n" + "\n\n".join(errors))
                 self._refresh_installed()
                 self._sync_roles()
             return
@@ -1077,8 +1108,8 @@ class HardwareConfigWidget(QWidget):
         errors: list[str] = []
         if dev in self._failed:
             _relabel(dev, new_name)
-        elif not self._load_device(dev, new_name):
-            errors.append(f"Failed to rename {old_name!r}:\n\n{self._failed[dev]}")
+        else:
+            errors += self._reload_device(dev, new_name)
 
         # peripherals point at their hub, and port users at their serial device
         for other in self._model.devices:
@@ -1089,9 +1120,8 @@ class HardwareConfigWidget(QWidget):
             if other.port == old_name:
                 other.port = new_name
                 # it keeps the label of its port from when it was initialized
-                if other not in self._failed and not self._load_device(other):
-                    error = self._failed[other]
-                    errors.append(f"Failed to initialize {other.name!r}:\n\n{error}")
+                if other not in self._failed:
+                    errors += self._reload_device(other)
 
         for label, new in self._renamed.items():
             if new == old_name:
@@ -1106,7 +1136,7 @@ class HardwareConfigWidget(QWidget):
         self._update_dirty()
         self._show_installed(dev)
         if errors:
-            self._warn("\n\n".join(errors))
+            self._warn(f"Failed to rename {old_name!r}:\n\n" + "\n\n".join(errors))
         self.statusMessage.emit(f"Renamed {old_name} to {new_name}")
 
     def _on_delay_changed(self, dev: Device, delay_ms: float) -> None:

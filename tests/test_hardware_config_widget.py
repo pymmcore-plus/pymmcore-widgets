@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -1076,8 +1077,14 @@ def test_renaming_updates_the_references(
 ) -> None:
     camera = wdg.model.get_device("Camera")
     camera.properties.append(_PortProperty("Camera", "Port", "DHub", is_pre_init=True))
-    # reading the camera again would drop its property, which the core has not
-    with patch.object(wdg, "_initialize_device"):
+    initialize = wdg._initialize_device
+
+    def initialize_others(dev: Device) -> None:
+        # reading the camera again would drop its property, which the core has not
+        if dev is not camera:
+            initialize(dev)
+
+    with patch.object(wdg, "_initialize_device", initialize_others):
         _rename(wdg, "DHub", "Hub")
     assert global_mmcore.getParentLabel("XY") == "Hub"
     assert wdg.model.get_device("XY").parent_label == "Hub"
@@ -1239,7 +1246,7 @@ def test_renaming_a_port_reloads_the_devices_connected_to_it(
     wdg: HardwareConfigWidget, warning: Mock, fails: bool
 ) -> None:
     camera = wdg.model.get_device("Camera")
-    camera.properties.append(_PortProperty("Camera", "Port", "DHub", is_pre_init=True))
+    camera.properties.append(_PortProperty("Camera", "Port", "Z1", is_pre_init=True))
     initialized: list[str] = []
 
     def initialize(dev: Device, *, reload: bool = False) -> None:
@@ -1248,10 +1255,115 @@ def test_renaming_a_port_reloads_the_devices_connected_to_it(
             raise RuntimeError("no")
 
     with patch.object(wdg, "_initialize_device", initialize):
-        _rename(wdg, "DHub", "Hub")
-    assert initialized == ["Hub", "Camera"]
+        _rename(wdg, "Z1", "Port")
+    assert initialized == ["Port", "Camera"]
     assert (camera in wdg._failed) is fails
     assert warning.called is fails
+
+
+def _record_loads(core: CMMCorePlus) -> AbstractContextManager:
+    """Record which devices are unloaded ("-label") and initialized ("label")."""
+    unload, initialize = core.unloadDevice, core.initializeDevice
+    calls: list[str] = []
+
+    def _unload(label: str) -> None:
+        calls.append(f"-{label}")
+        unload(label)
+
+    def _initialize(label: str) -> None:
+        calls.append(label)
+        initialize(label)
+
+    @contextmanager
+    def record() -> Iterator[list[str]]:
+        with patch.object(core, "unloadDevice", _unload):
+            with patch.object(core, "initializeDevice", _initialize):
+                yield calls
+
+    return record()
+
+
+def _peripherals(wdg: HardwareConfigWidget, hub: str) -> list[str]:
+    return [d.name for d in wdg.model.devices if d.parent_label == hub]
+
+
+def test_renaming_a_hub_reloads_its_peripherals(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    core = global_mmcore
+    core.setProperty("Camera", "Gain", "3")
+    core.setDeviceDelayMs("Dichroic", 12)
+    wdg.reloadModel()
+    peripherals = _peripherals(wdg, "DHub")
+    roles = [core.getCameraDevice(), core.getXYStageDevice(), core.getShutterDevice()]
+    assert "Camera" in peripherals
+    other = set(core.getLoadedDevices()) - {"DHub", "Core", *peripherals}
+    assert other
+
+    with _record_loads(core) as calls:
+        _rename(wdg, "DHub", "Hub")
+    # unloaded before the hub, as they may need it to shut down
+    assert calls[: len(peripherals) + 1] == [*(f"-{p}" for p in peripherals), "-DHub"]
+    assert calls[len(peripherals) + 1 :] == ["Hub", *peripherals]
+    warning.assert_not_called()
+    assert not wdg._failed
+    assert _peripherals(wdg, "Hub") == peripherals
+    assert all(core.getParentLabel(p) == "Hub" for p in peripherals)
+    # as they were
+    assert core.getProperty("Camera", "Gain") == "3"
+    assert core.getDeviceDelayMs("Dichroic") == 12
+    assert roles == [
+        core.getCameraDevice(),
+        core.getXYStageDevice(),
+        core.getShutterDevice(),
+    ]
+
+
+def test_changing_a_hub_reloads_its_peripherals(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    hub = wdg.model.get_device("DHub")
+    prop = _PortProperty("DHub", "Setup", "0", is_pre_init=True)
+    hub.properties.append(prop)
+    peripherals = _peripherals(wdg, "DHub")
+    with _record_loads(global_mmcore) as calls:
+        with patch.object(hub, "set_property"):
+            wdg._on_property_changed(prop, "1")
+    assert calls == [*(f"-{p}" for p in peripherals), "-DHub", "DHub", *peripherals]
+    warning.assert_not_called()
+
+
+def test_peripherals_are_not_loaded_without_their_hub(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    core = global_mmcore
+    peripherals = _peripherals(wdg, "DHub")
+    camera = wdg.model.get_device("Camera")
+    with _fail(core, "Hub"):
+        _rename(wdg, "DHub", "Hub")
+    warning.assert_called_once()
+    assert {d.name for d in wdg._failed} == {"Hub", *peripherals}
+    assert not {"Hub", *peripherals} & set(core.getLoadedDevices())
+    assert "Hub" in wdg._failed[camera]
+    assert wdg._default_roles["Camera"] == "Camera"
+
+    _select_installed(wdg, "Hub")
+    _initialize(wdg)  # with its peripherals
+    warning.assert_called_once()
+    assert not wdg._failed
+    assert all(core.getParentLabel(p) == "Hub" for p in peripherals)
+    assert core.getCameraDevice() == "Camera"
+
+
+def test_peripheral_that_fails_with_a_new_hub(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    with _fail(global_mmcore, "Camera"):
+        _rename(wdg, "DHub", "Hub")
+    warning.assert_called_once()
+    assert "'Camera': no" in warning.call_args.args[2]
+    assert [d.name for d in wdg._failed] == ["Camera"]
+    assert wdg.model.get_device("Camera").parent_label == "Hub"
 
 
 def test_failed_rename_can_be_retried(
