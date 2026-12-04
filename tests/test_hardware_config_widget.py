@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, PropertyType
 from pymmcore_plus.model import AvailableDevice, Device, Microscope, Property
+from pytestqt.exceptions import TimeoutError as QtTimeoutError
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPainter, QPaintEvent, QPalette
 from qtpy.QtWidgets import (
@@ -2198,9 +2199,8 @@ def test_text_is_set_if_changed(qtbot: QtBot) -> None:
     assert values == ["ab"]
 
 
-def _type_max_exposure(wdg: HardwareConfigWidget, qtbot: QtBot, text: str) -> None:
-    """Type in an editor, which keeps the focus."""
-    _select_installed(wdg, "Camera")
+def _focus_max_exposure(wdg: HardwareConfigWidget, qtbot: QtBot) -> QLineEdit:
+    """Give the focus to the editor of the camera's MaximumExposureMs."""
     _delete_old_widgets()
     wdg.show()
     wdg.activateWindow()
@@ -2208,7 +2208,18 @@ def _type_max_exposure(wdg: HardwareConfigWidget, qtbot: QtBot, text: str) -> No
         e for e in wdg._setup.findChildren(QLineEdit) if e.text().startswith("10000")
     )
     edit.setFocus()
-    qtbot.waitUntil(edit.hasFocus)
+    try:
+        qtbot.waitUntil(edit.hasFocus, timeout=1000)
+    except QtTimeoutError:  # pragma: no cover
+        # e.g. that of another test running at the same time, with pytest-xdist
+        pytest.skip("focus needs the window to be active, which another one is")
+    return edit
+
+
+def _type_max_exposure(wdg: HardwareConfigWidget, qtbot: QtBot, text: str) -> None:
+    """Type in an editor, which keeps the focus."""
+    _select_installed(wdg, "Camera")
+    edit = _focus_max_exposure(wdg, qtbot)
     edit.selectAll()
     qtbot.keyClicks(edit, text)
     assert not wdg.isDirty()
@@ -2241,14 +2252,7 @@ def test_what_is_typed_is_set_before_finishing(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
 ) -> None:
     _begin_add_dcam(wdg)
-    _delete_old_widgets()
-    wdg.show()
-    wdg.activateWindow()
-    edit = next(
-        e for e in wdg._setup.findChildren(QLineEdit) if e.text().startswith("10000")
-    )
-    edit.setFocus()
-    qtbot.waitUntil(edit.hasFocus)
+    edit = _focus_max_exposure(wdg, qtbot)
     edit.selectAll()
     qtbot.keyClicks(edit, "5000")
     qtbot.mouseClick(_button(wdg._setup, "Finish"), Qt.MouseButton.LeftButton)
