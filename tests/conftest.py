@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from pytest import FixtureRequest
+    from pytestqt.qtbot import QtBot
     from qtpy.QtWidgets import QApplication
 
 # ###################################################
@@ -105,10 +106,12 @@ def assert_max_instance_depth(
 
 # to create a new CMMCorePlus() for every test
 @pytest.fixture(autouse=True)
-def global_mmcore(qapp: QApplication) -> Iterator[CMMCorePlus]:
+def global_mmcore(qapp: QApplication, qtbot: QtBot) -> Iterator[CMMCorePlus]:
     mmc = CMMCorePlus()
-    mmc.loadSystemConfiguration(TEST_CONFIG)
-    qapp.processEvents()
+    # The core's events come later, from another thread, in the order they were
+    # posted: this one is the last of the load. Otherwise they could reach the test.
+    with qtbot.waitSignal(mmc.events.systemConfigurationLoaded):
+        mmc.loadSystemConfiguration(TEST_CONFIG)
 
     global _fixed_instance
     _fixed_instance = mmc
@@ -118,8 +121,9 @@ def global_mmcore(qapp: QApplication) -> Iterator[CMMCorePlus]:
         _fixed_instance = None
     # FIXME: would be better if this wasn't needed, or was fixed upstream
     DeviceAccumulator._CACHE.clear()
-    mmc.unloadAllDevices()
-    qapp.processEvents()
+    # nor the next test, where its widgets could still be
+    with qtbot.waitSignal(mmc.events.systemConfigurationLoaded, raising=False):
+        mmc.unloadAllDevices()
 
     # This is a VERY strict test, which can be used to ensure that the test using
     # this fixture always passes through the mmcore instance to all created subwidgets.
