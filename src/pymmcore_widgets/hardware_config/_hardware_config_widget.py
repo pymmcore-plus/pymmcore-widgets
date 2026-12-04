@@ -284,7 +284,6 @@ class HardwareConfigWidget(QWidget):
             with busy(self._overlay, f"Loading {Path(path).name}…"):
                 try:
                     self._load_into_core(path)
-                    self._read_core(path)
                 except FileNotFoundError:
                     raise  # before unloading anything
                 except Exception as error:
@@ -296,6 +295,9 @@ class HardwareConfigWidget(QWidget):
                         raise error from None  # it says more
                     if not self._failed:
                         raise  # for something other than a device
+                else:
+                    # an error here is not one of the devices, which are loaded
+                    self._read_core(path)
         finally:
             self._loading = False
         if self._failed:
@@ -810,7 +812,10 @@ class HardwareConfigWidget(QWidget):
     def _unload_pending_port(self) -> None:
         """Drop a provisionally-loaded port device."""
         port, self._pending_port = self._pending_port, None
-        if port is not None and self._device(port.name) is None:
+        if port is None or port.name not in self._core.getLoadedDevices():
+            return
+        # not if it's installed, and may be in use
+        if (installed := self._device(port.name)) is None or installed in self._failed:
             with _carry_on(f"unload {port.name!r}"):
                 port.unload(self._core)
 
@@ -862,6 +867,9 @@ class HardwareConfigWidget(QWidget):
             self._initialize_device(dev, reload=True)
         except Exception as e:
             self._warn(f"Failed to initialize {dev.name!r}:\n\n{e}")
+            if not any(p.is_pre_init for p in dev.properties):
+                # nothing to change before a retry, which is to add it again
+                self._cancel_add()
             return
 
         self._model.devices.append(dev)
@@ -928,6 +936,14 @@ class HardwareConfigWidget(QWidget):
     # ------------------------- Removing -------------------------
 
     def _on_remove_requested(self, dev: Device) -> None:
+        # they would keep a port that is not in the file
+        if users := [d.name for d in self._model.devices if d.port == dev.name]:
+            self._warn(
+                f"{dev.name!r} can't be removed, as it's the port of "
+                f"{', '.join(map(repr, users))}. Remove them or change their port "
+                "first."
+            )
+            return
         # removing a hub orphans its peripherals, so drop them too
         doomed = [d for d in self._model.devices if d.parent_label == dev.name]
         for victim in (*doomed, dev):  # they may need the hub to shut down
@@ -967,7 +983,7 @@ class HardwareConfigWidget(QWidget):
                 core.setParentLabel(dev.name, dev.parent_label)
             self._initialize_device(dev)
         except Exception as e:
-            self._failed[dev] = str(e)
+            self._failed[dev] = str(e) or repr(e)  # shown only if not empty
             dev.delay_ms = delay
             if dev.name in core.getLoadedDevices():
                 with _carry_on(f"unload {dev.name!r}"):

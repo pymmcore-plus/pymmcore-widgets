@@ -699,6 +699,22 @@ def test_peripherals_need_a_label_of_their_own(
     assert set(global_mmcore.getLoadedDevices()) == installed | {"Core"}
 
 
+def test_failed_add_can_be_retried(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    """Of a device with nothing to set up, which isn't left half-added."""
+    _select_available(wdg, "DShutter")
+    with _fail(global_mmcore, "Lamp"):
+        wdg._begin_add("Lamp")
+    warning.assert_called_once()
+    assert wdg._pending is None
+    assert "Lamp" not in global_mmcore.getLoadedDevices()
+
+    wdg._begin_add("Lamp")
+    warning.assert_called_once()
+    assert "Lamp" in _installed_labels(wdg)
+
+
 def test_added_hub_is_an_edit_before_its_peripherals_are_chosen(
     wdg: HardwareConfigWidget,
 ) -> None:
@@ -944,6 +960,55 @@ def test_shared_port_that_fails_is_listed_as_failed(
     assert not wdg._failed
     assert "Dev2" in _installed_labels(wdg)
     assert _port_setting(global_mmcore) == 5000
+
+
+def test_failed_port_is_not_left_loaded(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+    port = wdg.model.get_device("DCam")
+    with _fail(global_mmcore, "DCam"):
+        wdg._reload_device(port)
+    assert port in wdg._failed
+
+    _begin_add_on_port(wdg, "Dev2")  # which loads it, to show its settings
+    wdg._cancel_add()
+    assert "DCam" not in global_mmcore.getLoadedDevices()
+    wdg._retry_device(port)
+    assert not wdg._failed
+
+
+def test_port_in_use_is_not_removed(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+    # which reading the demo device again dropped
+    user = wdg.model.get_device("Dev")
+    user.properties.append(_PortProperty("Dev", "Port", "DCam", is_pre_init=True))
+    port = wdg.model.get_device("DCam")
+    wdg._on_remove_requested(port)
+    assert "'Dev'" in warning.call_args.args[2]
+    assert "DCam" in _installed_labels(wdg)
+    assert "DCam" in global_mmcore.getLoadedDevices()
+
+    wdg._on_remove_requested(user)
+    wdg._on_remove_requested(port)
+    assert "DCam" not in global_mmcore.getLoadedDevices()
+    warning.assert_called_once()
+
+
+def test_only_the_setup_properties_of_a_port_are_shown(
+    wdg: HardwareConfigWidget,
+) -> None:
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+    _begin_add_on_port(wdg, "Dev2")  # on the port, now initialized
+    _delete_old_widgets()
+    labels = {label.text() for label in wdg._setup.findChildren(QLabel)}
+    assert "MaximumExposureMs:" in labels
+    assert "Exposure:" not in labels  # not saved
 
 
 def test_cancelling_does_not_change_a_shared_port(
@@ -1366,6 +1431,15 @@ def test_peripheral_that_fails_with_a_new_hub(
     assert wdg.model.get_device("Camera").parent_label == "Hub"
 
 
+def test_failure_without_a_message(wdg: HardwareConfigWidget, warning: Mock) -> None:
+    camera = wdg.model.get_device("Camera")
+    with patch.object(wdg, "_initialize_device", side_effect=RuntimeError()):
+        wdg._retry_device(camera)
+    assert wdg._failed[camera]
+    _delete_old_widgets()
+    assert _button(wdg._setup, "Initialize")
+
+
 def test_failed_rename_can_be_retried(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
 ) -> None:
@@ -1539,6 +1613,19 @@ def test_load_that_fails_for_something_other_than_a_device(
         wdg.loadFile(str(path))
     assert _installed_labels(wdg) == devices
     assert set(global_mmcore.getLoadedDevices()) == {"Core", *devices}
+
+
+def test_model_that_fails_after_loading(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    """The devices are not loaded a second time, one by one."""
+    with (
+        patch.object(wdg, "_read_core", side_effect=RuntimeError("model")),
+        patch.object(wdg, "_load_each_device") as load_each_device,
+        pytest.raises(RuntimeError, match="model"),
+    ):
+        wdg.loadFile(TEST_CONFIG)
+    load_each_device.assert_not_called()
 
 
 @pytest.mark.parametrize("text", ["Device,Camera", "Device,A,B,C\n#py pyDevice,D,E,F"])

@@ -403,7 +403,9 @@ class DeviceSetupPane(QGroupBox):
         """Add the settings of the serial `port` a device is connected to, if any."""
         if port is not None:
             self._add_section(f"Serial port — {port.name}")
-            self._add_properties([p for p in port.properties if not p.is_read_only])
+            # only those are saved, as for a device
+            setup = [p for p in port.properties if p.is_pre_init and not p.is_read_only]
+            self._add_properties(setup)
 
     def _port_chooser(
         self, prop: Property, serial_devices: Sequence[Device]
