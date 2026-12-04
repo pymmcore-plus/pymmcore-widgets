@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -38,7 +39,14 @@ from ._panes import (
     unique_label,
 )
 from ._peripherals import PeripheralsDialog, PeripheralSetupDialog
-from ._presets import preset_settings, read_pixel_sizes, relabel_presets
+from ._presets import (
+    PIXEL_SIZE_WARNING,
+    define_pixel_sizes,
+    preset_settings,
+    read_pixel_size_lines,
+    read_pixel_sizes,
+    relabel_presets,
+)
 from ._setup_pane import DeviceSetupPane
 
 if TYPE_CHECKING:
@@ -297,7 +305,8 @@ class HardwareConfigWidget(QWidget):
                         raise  # for something other than a device
                 else:
                     # an error here is not one of the devices, which are loaded
-                    self._read_core(path)
+                    # (as the core has it, e.g. resolved, to know its event)
+                    self._read_core(self._core.systemConfigurationFile() or path)
         finally:
             self._loading = False
         if self._failed:
@@ -503,22 +512,25 @@ class HardwareConfigWidget(QWidget):
         )
 
     def _on_system_config_loaded(self) -> None:
-        if not (self._loading or self._is_partly_loaded()):
+        if not (self._loading or self._has_core_state()):
             # gone, and their labels may now be those of other devices
             self._pending = self._pending_port = None
             self._reload("Loading configuration…")
 
-    def _is_partly_loaded(self) -> bool:
-        """Whether the core has what `_load_each_device` could load.
+    def _has_core_state(self) -> bool:
+        """Whether the core has the configuration of the model, as it was loaded.
 
-        MMCore may report the load that failed before it only afterwards, and
-        reading the core again would forget the devices that failed.
+        MMCore reports a load or an unload only afterwards, from another thread:
+        that of this widget once it's done. Reading the core again would scan the
+        adapters again, and forget the devices that failed to load.
         """
+        devices: set[str] = set(self._core.getLoadedDevices())
+        if not self._model.devices:
+            return devices == {Keyword.CoreDevice}  # whatever file it had
         loaded = {d.name for d in self._model.devices if d not in self._failed}
         return (
-            bool(self._failed)
-            and self._core.systemConfigurationFile() == self._model.config_file
-            and set(self._core.getLoadedDevices()) == {Keyword.CoreDevice, *loaded}
+            self._core.systemConfigurationFile() == self._model.config_file
+            and devices == {Keyword.CoreDevice, *loaded}
         )
 
     # ------------------------- Refreshing -------------------------
@@ -570,7 +582,11 @@ class HardwareConfigWidget(QWidget):
         if hasattr(core, "isPyDevice") and "#py " in Path(path).read_text():
             raise NotImplementedError("the model doesn't read Python devices")
         model = Microscope(config_file=path)
-        model.load_config(path)
+        with warnings.catch_warnings():
+            # its lines that are read below
+            warnings.filterwarnings("ignore", PIXEL_SIZE_WARNING, RuntimeWarning)
+            model.load_config(path)
+        read_pixel_size_lines(path, model.pixel_size_group)
 
         # the file has no types, and neither have the peripherals of a loaded hub
         types = {
@@ -587,9 +603,11 @@ class HardwareConfigWidget(QWidget):
         for dev in sorted(model.devices, key=lambda d: order.get(d.device_type, 2)):
             self._load_device(dev)
 
-        for group in (*model.config_groups.values(), model.pixel_size_group):
+        for group in model.config_groups.values():
             with _carry_on(f"define {group.name!r}"):
                 group.apply_to_core(core, then_update=False)
+        with _carry_on("define the pixel sizes"):
+            define_pixel_sizes(core, model.pixel_size_group)
         failed = {d.name: d for d in self._failed}
         for prop in model.core_device.properties:
             if prop.value in failed:
@@ -797,6 +815,7 @@ class HardwareConfigWidget(QWidget):
         """Connect an installed device to another port, added if it's new."""
         if (dev := self._device(prop.device_name)) is None:
             return
+        old = dev.port
         if library and self._device(name) is None:
             port = _serial_device(name, library)
             if not self._load_device(port):
@@ -806,6 +825,9 @@ class HardwareConfigWidget(QWidget):
             # before the device that uses it, also in the file
             self._model.devices.insert(self._model.devices.index(dev), port)
         self._on_property_changed(prop, name)
+        if self._remove_unused_ports({old}):
+            self._update_presets()
+            self._update_dirty()
         self._refresh_devices()
         self._show_installed(dev)
 
@@ -819,8 +841,11 @@ class HardwareConfigWidget(QWidget):
             with _carry_on(f"unload {port.name!r}"):
                 port.unload(self._core)
 
-    def _add_pending_port(self, port: Device) -> None:
-        """Initialize the `port` of the pending device and add it, if it's new."""
+    def _add_pending_port(self, port: Device) -> Device | None:
+        """Initialize the `port` of the pending device.
+
+        Returns it if it's new, to add with the device once that is initialized.
+        """
         core = self._core
         properties = [replace(prop) for prop in port.properties]
         if (installed := self._device(port.name)) is None:
@@ -830,7 +855,7 @@ class HardwareConfigWidget(QWidget):
             for prop in properties
             if not prop.is_read_only
         ):
-            return  # don't reopen a port that other devices may be using
+            return None  # don't reopen a port that other devices may be using
         else:
             dev = installed
             dev.properties = properties
@@ -842,17 +867,17 @@ class HardwareConfigWidget(QWidget):
             if installed is None:
                 del self._failed[dev]
             raise RuntimeError(error)
-        if installed is None:
-            self._model.devices.append(dev)
+        return dev if installed is None else None
 
     def _finish_add(self) -> None:
         """Initialize the pending device and commit it to the model."""
         if (dev := self._pending) is None:
             return
         # before the device that uses it, which could otherwise fail or hang
+        new_port = None
         if (port := self._pending_port) is not None:
             try:
-                self._add_pending_port(port)
+                new_port = self._add_pending_port(port)
             except Exception as e:
                 self._refresh_installed()
                 self._update_dirty()
@@ -872,6 +897,9 @@ class HardwareConfigWidget(QWidget):
                 self._cancel_add()
             return
 
+        # the port isn't kept for a device that is not added, as in Micro-Manager
+        if new_port is not None:
+            self._model.devices.append(new_port)
         self._model.devices.append(dev)
         self._pending = self._pending_port = None
         # before offering the peripherals, which a new hub makes available
@@ -879,14 +907,20 @@ class HardwareConfigWidget(QWidget):
         self._sync_roles()
         self._update_dirty()
         if dev.device_type is DeviceType.Hub:
-            self._add_peripherals(dev)
+            self._add_peripherals(dev, asked=False)
         self._show_installed(dev)
 
-    def _add_peripherals(self, hub: Device) -> None:
-        """Offer to add the hub's remaining peripherals."""
+    def _add_peripherals(self, hub: Device, *, asked: bool = True) -> None:
+        """Offer to add the hub's remaining peripherals.
+
+        If there are none, the user is told only if `asked` for them.
+        """
         dlg = PeripheralsDialog(hub, self._model, self)
         if not dlg.has_peripherals():
-            self._warn(f"There are no available peripheral devices for {hub.name!r}.")
+            if asked:
+                self._warn(
+                    f"There are no available peripheral devices for {hub.name!r}."
+                )
             return
         if not dlg.exec():
             return
@@ -947,22 +981,35 @@ class HardwareConfigWidget(QWidget):
         # removing a hub orphans its peripherals, so drop them too
         doomed = [d for d in self._model.devices if d.parent_label == dev.name]
         for victim in (*doomed, dev):  # they may need the hub to shut down
-            # a label that was given again, or may be
-            self._renamed = {
-                old: new
-                for old, new in self._renamed.items()
-                if victim.name not in (old, new)
-            }
-            self._model.devices = [d for d in self._model.devices if d is not victim]
-            if self._failed.pop(victim, None) is None:
-                with _carry_on(f"unload {victim.name!r}"):
-                    victim.unload(self._core)
-            self._pop_vacant_roles(victim)
+            self._remove_device(victim)
+        self._remove_unused_ports({d.port for d in (*doomed, dev)})
         self._update_presets()
         self._refresh_devices()
         self._sync_roles()
         self._update_dirty()
         self._setup.show_empty()
+
+    def _remove_device(self, dev: Device) -> None:
+        # a label that was given again, or may be
+        self._renamed = {
+            old: new for old, new in self._renamed.items() if dev.name not in (old, new)
+        }
+        self._model.devices = [d for d in self._model.devices if d is not dev]
+        if self._failed.pop(dev, None) is None:
+            with _carry_on(f"unload {dev.name!r}"):
+                dev.unload(self._core)
+        self._pop_vacant_roles(dev)
+
+    def _remove_unused_ports(self, labels: set[str | None]) -> bool:
+        """Remove the serial devices of `labels` that no device uses anymore.
+
+        Micro-Manager keeps only the ports in use. Returns whether any was removed.
+        """
+        unused = labels - {d.port for d in self._model.devices}
+        ports = [d for d in self._model.devices if d.name in unused]
+        for port in ports:
+            self._remove_device(port)
+        return bool(ports)
 
     # ------------------------- Editing -------------------------
 
@@ -1163,6 +1210,7 @@ class HardwareConfigWidget(QWidget):
         """Rename one position of a state device (filter wheel, turret, ...)."""
         label = label.strip()
         if not label or dev.labels[state] == label:
+            self._show_installed(dev)  # what was typed, which is not set
             return
         try:
             self._core.defineStateLabel(dev.name, state, label)

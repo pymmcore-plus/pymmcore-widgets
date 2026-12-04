@@ -12,6 +12,7 @@ from pytestqt.exceptions import TimeoutError as QtTimeoutError
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPainter, QPaintEvent, QPalette
 from qtpy.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -31,6 +32,7 @@ from qtpy.QtWidgets import (
 from pymmcore_widgets import HardwareConfigWidget
 from pymmcore_widgets._util import combo_box_height
 from pymmcore_widgets.hardware_config._panes import (
+    WARNING_COLOR,
     AvailableDevicesPane,
     unique_label,
 )
@@ -38,7 +40,11 @@ from pymmcore_widgets.hardware_config._peripherals import (
     PeripheralsDialog,
     PeripheralSetupDialog,
 )
-from pymmcore_widgets.hardware_config._setup_pane import DeviceSetupPane, _editor_for
+from pymmcore_widgets.hardware_config._setup_pane import (
+    SETTLE_MS,
+    DeviceSetupPane,
+    _editor_for,
+)
 
 from .conftest import TEST_CONFIG
 
@@ -732,7 +738,9 @@ def test_added_hub_is_an_edit_before_its_peripherals_are_chosen(
 
 def test_hub_without_peripherals(wdg: HardwareConfigWidget, warning: Mock) -> None:
     with patch.object(Device, "available_peripherals", return_value=[]):
-        wdg._add_peripherals(wdg.model.get_device("DHub"))
+        hub = _add(wdg, "DHub", "DHub-2")
+        warning.assert_not_called()  # if they were not asked for
+        wdg._setup.peripheralsRequested.emit(hub)
     warning.assert_called_once()
 
 
@@ -911,7 +919,7 @@ def test_port_settings_can_be_corrected(
     warning.assert_called_once()
     assert wdg._pending is not None
     assert not wdg._failed
-    assert ("DCam" in _installed_labels(wdg)) is (failed == "Dev")
+    assert "DCam" not in _installed_labels(wdg)  # until its device is added
 
     wdg._setup.propertyChanged.emit(setting, "5000")
     wdg._finish_add()
@@ -994,10 +1002,48 @@ def test_port_in_use_is_not_removed(
     assert "DCam" in _installed_labels(wdg)
     assert "DCam" in global_mmcore.getLoadedDevices()
 
-    wdg._on_remove_requested(user)
-    wdg._on_remove_requested(port)
+    wdg._on_remove_requested(user)  # and the port, which no device uses anymore
+    assert "DCam" not in _installed_labels(wdg)
     assert "DCam" not in global_mmcore.getLoadedDevices()
     warning.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["cancel", "other port"])
+def test_port_of_a_device_not_added_is_not_kept(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock, action: str
+) -> None:
+    _begin_add_on_port(wdg, "Dev")
+    with _fail(global_mmcore, "Dev"):
+        wdg._finish_add()
+    warning.assert_called_once()
+    if action == "cancel":
+        wdg._cancel_add()
+    else:
+        wdg._on_port_selected(wdg._pending.get_property("Port"), "", "")
+    assert "DCam" not in _installed_labels(wdg)
+    assert "DCam" not in global_mmcore.getLoadedDevices()
+    assert not wdg.isDirty()
+
+
+def test_port_is_removed_with_the_last_device_using_it(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    users = []
+    for label in ("Dev", "Dev2"):
+        _begin_add_on_port(wdg, label)
+        wdg._finish_add()
+        # which reading the demo device again dropped
+        user = wdg.model.get_device(label)
+        user.properties.append(_PortProperty(label, "Port", "DCam", is_pre_init=True))
+        users.append(user)
+
+    wdg._on_remove_requested(users[0])
+    assert "DCam" in _installed_labels(wdg)
+    assert "DCam" in global_mmcore.getLoadedDevices()
+    wdg._on_remove_requested(users[1])
+    assert "DCam" not in _installed_labels(wdg)
+    assert "DCam" not in global_mmcore.getLoadedDevices()
+    warning.assert_not_called()
 
 
 def test_only_the_setup_properties_of_a_port_are_shown(
@@ -1074,9 +1120,10 @@ def test_change_the_port_of_an_installed_device(
     texts = [label.text() for label in wdg._setup.findChildren(QLabel)]
     assert f"Serial port — {PORT.name}" in texts
 
-    # it's added once
+    # it's added once, and removed when no device uses it
     _choose_port(wdg, "")
     assert camera.port == ""
+    assert PORT.name not in _installed_labels(wdg)
     _choose_port(wdg, PORT.name)
     assert _installed_labels(wdg).count(PORT.name) == 1
     warning.assert_not_called()
@@ -1523,6 +1570,22 @@ def _saved_lines(wdg: HardwareConfigWidget, cfg: Path) -> set[str]:
     return {line for line in cfg.read_text().splitlines() if line}
 
 
+def test_load_what_can_be_keeps_all_pixel_size_values(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path
+) -> None:
+    core = global_mmcore
+    if not hasattr(core, "setPixelSizeOptimalZUm"):
+        pytest.skip("not in this version of MMCore")
+    lines = "PixelSizeAngle_dxdz,Res10x,0.3\nPixelSizeAngle_dydz,Res10x,0.4\n"
+    lines += "PixelSizeOptimalZ_Um,Res10x,2.5\n"
+    broken.write_text(broken.read_text() + lines)
+    wdg.loadFile(str(broken))
+    assert wdg._failed
+    assert core.getPixelSizedxdz("Res10x") == 0.3
+    assert core.getPixelSizedydz("Res10x") == 0.4
+    assert core.getPixelSizeOptimalZUm("Res10x") == 2.5
+
+
 def test_failed_devices_are_saved(
     wdg: HardwareConfigWidget, broken: Path, tmp_path: Path
 ) -> None:
@@ -1534,6 +1597,25 @@ def test_failed_devices_are_saved(
         if ",Camera," in line or ",Dichroic," in line
     }
     assert kept - lines == set()
+
+
+def test_failure_is_in_the_warning_color(
+    wdg: HardwareConfigWidget, broken: Path
+) -> None:
+    wdg.loadFile(str(broken))
+    _select_installed(wdg, "Camera")
+    _delete_old_widgets()
+    label = next(
+        label
+        for label in wdg._setup.findChildren(QLabel)
+        if label.text().startswith("This device failed to load")
+    )
+    assert not label.styleSheet()  # the application's theme applies
+    color = QColor(WARNING_COLOR)
+    assert label.palette().color(QPalette.ColorRole.WindowText) == color
+    # as a theme may do for every widget
+    label.setPalette(QApplication.palette())
+    assert label.palette().color(QPalette.ColorRole.WindowText) == color
 
 
 def test_failed_device_can_be_fixed(
@@ -1661,6 +1743,14 @@ def test_state_labels(
     assert global_mmcore.getStateLabels("Objective")[1] == "20X"
     assert wdg.model.get_device("Objective").labels[1] == "20X"
     assert wdg.isDirty()
+
+    # a label is needed
+    table.item(1, 1).setText(" ")
+    _delete_old_widgets()
+    table = wdg._setup.findChild(QTableWidget)
+    assert table.item(1, 1).text() == "20X"
+    assert global_mmcore.getStateLabels("Objective")[1] == "20X"
+    warning.assert_not_called()
 
     with patch.object(
         global_mmcore, "defineStateLabel", side_effect=RuntimeError("no")
@@ -1818,6 +1908,36 @@ def test_load_config(
     assert global_mmcore.getFocusDevice() == "Z"
     assert wdg.model.config_file == TEST_CONFIG
     assert not wdg.isDirty()
+
+
+@pytest.mark.parametrize("action", ["load", "load by name", "load what can be", "new"])
+def test_own_load_is_not_read_again(
+    wdg: HardwareConfigWidget,
+    global_mmcore: CMMCorePlus,
+    broken: Path,
+    qtbot: QtBot,
+    action: str,
+) -> None:
+    """The core reports it later, from another thread."""
+    loaded = global_mmcore.events.systemConfigurationLoaded
+    scan = patch.object(wdg, "_list_available", wraps=wdg._list_available)
+    with scan as mock, qtbot.waitSignal(loaded):
+        if action == "load":
+            wdg.loadFile(TEST_CONFIG)
+        elif action == "load by name":
+            wdg.loadFile("MMConfig_demo.cfg")  # in the Micro-Manager folder
+        elif action == "load what can be":
+            wdg.loadFile(str(broken))
+        else:
+            wdg.resetConfig()
+        qtbot.wait(100)  # for any other event
+        mock.assert_called_once()
+
+        # but a load elsewhere is read
+        other = "MMConfig_demo.cfg" if action == "load" else TEST_CONFIG
+        with qtbot.waitSignal(loaded):
+            global_mmcore.loadSystemConfiguration(other)
+        qtbot.waitUntil(lambda: mock.call_count == 2)
 
 
 def test_load_config_warns_of_failures(
@@ -2185,6 +2305,36 @@ def test_numbers_are_set_once_typed(qtbot: QtBot, prop_type: PropertyType) -> No
     assert not values
     qtbot.keyClick(spin, Qt.Key.Key_Return)
     assert values == [500]
+
+
+@pytest.mark.parametrize("prop_type", [PropertyType.Integer, PropertyType.Float])
+def test_numbers_are_set_once_the_steps_stop(
+    qtbot: QtBot, prop_type: PropertyType
+) -> None:
+    prop = Property(
+        "Dev",
+        "Prop",
+        "1",
+        has_limits=True,
+        upper_limit=1000,
+        property_type=prop_type,
+    )
+    values: list[float] = []
+    spin = _editor_for(prop, lambda value: values.append(float(value)))
+    qtbot.addWidget(spin)
+    for _ in range(3):
+        spin.stepUp()  # as the arrows do
+    assert not values
+    qtbot.waitUntil(lambda: bool(values), timeout=2 * SETTLE_MS)
+    assert values == [4]
+
+    # at once when the editing is finished, and only if it changed
+    spin.stepUp()
+    spin.editingFinished.emit()
+    spin.editingFinished.emit()
+    assert values == [4, 5]
+    qtbot.wait(2 * SETTLE_MS)
+    assert values == [4, 5]
 
 
 def test_text_is_set_if_changed(qtbot: QtBot) -> None:

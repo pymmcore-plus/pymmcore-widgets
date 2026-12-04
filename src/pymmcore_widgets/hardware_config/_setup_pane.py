@@ -6,7 +6,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from pymmcore_plus import DeviceType, FocusDirection, Keyword, PropertyType
-from qtpy.QtCore import QEvent, Qt, Signal
+from qtpy.QtCore import QEvent, Qt, QTimer, Signal
+from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -65,8 +66,7 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
         spin.setRange(int(prop.lower_limit), int(prop.upper_limit))
         with suppress(TypeError, ValueError):
             spin.setValue(int(float(prop.value)))
-        spin.setKeyboardTracking(False)  # each change may reload the device
-        spin.valueChanged.connect(lambda v: on_change(str(v)))
+        _apply_when_settled(spin, on_change)
         return spin
 
     if prop.has_limits and prop.property_type is PropertyType.Float:
@@ -75,8 +75,7 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
         dspin.setDecimals(3)
         with suppress(TypeError, ValueError):
             dspin.setValue(float(prop.value))
-        dspin.setKeyboardTracking(False)
-        dspin.valueChanged.connect(lambda v: on_change(str(v)))
+        _apply_when_settled(dspin, on_change)
         return dspin
 
     line = QLineEdit(str(prop.value))
@@ -87,6 +86,63 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
 
     line.editingFinished.connect(_on_edited)
     return line
+
+
+# how long the value of a spin box must stay the same to be applied
+SETTLE_MS = 500
+
+
+def _apply_when_settled(
+    spin: QSpinBox | QDoubleSpinBox, on_change: Callable[[str], None]
+) -> None:
+    """Apply the value once it stops changing, not at each step of the arrows.
+
+    Each change of a pre-init value reloads the device, and a hub's peripherals.
+    It's applied at once when the editing is finished, e.g. the focus is lost.
+    """
+    spin.setKeyboardTracking(False)  # nor at each key typed
+    timer = QTimer(spin)
+    timer.setSingleShot(True)
+    timer.setInterval(SETTLE_MS)
+
+    def apply() -> None:
+        timer.stop()
+        on_change(str(spin.value()))
+
+    def apply_pending() -> None:
+        if timer.isActive():
+            apply()
+
+    timer.timeout.connect(apply)
+    spin.valueChanged.connect(timer.start)
+    spin.editingFinished.connect(apply_pending)
+
+
+class _WarningLabel(QLabel):
+    """A label in the warning color, without a stylesheet.
+
+    The color is set again if the palette is replaced, as an application's theme
+    may do for every widget.
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self._set_color()
+
+    def _set_color(self) -> None:
+        palette = self.palette()
+        color = QColor(WARNING_COLOR)
+        if palette.color(QPalette.ColorRole.WindowText) != color:
+            palette.setColor(QPalette.ColorRole.WindowText, color)
+            self.setPalette(palette)
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        super().changeEvent(a0)
+        if a0 is not None and a0.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self._set_color()
 
 
 class DeviceSetupPane(QGroupBox):
@@ -336,10 +392,9 @@ class DeviceSetupPane(QGroupBox):
         self._body_layout.addWidget(desc)
 
     def _add_error(self, error: str) -> None:
-        label = QLabel(f"This device failed to load:\n{error}")
+        label = _WarningLabel(f"This device failed to load:\n{error}")
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
-        label.setStyleSheet(f"color: {WARNING_COLOR};")
         self._body_layout.addWidget(label)
 
     def _add_state_labels(self, dev: Device) -> None:
