@@ -6,7 +6,7 @@ import logging
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pymmcore_plus import CFGGroup, CMMCorePlus, DeviceType, FocusDirection, Keyword
 from pymmcore_plus.model import Device, Microscope
@@ -181,6 +181,7 @@ class HardwareConfigWidget(QWidget):
         ):
             button = QPushButton(text)
             button.setProperty("variant", "primary")
+            button.setAutoDefault(False)  # for Enter, if this is in a dialog
             button.clicked.connect(slot)
             buttons_layout.addWidget(button)
             self._button_icons[button] = icon
@@ -418,13 +419,20 @@ class HardwareConfigWidget(QWidget):
         if reload:
             dev.load(self._core, reload=True)
         for prop in dev.properties:
-            if prop.is_pre_init:
-                prop.apply_to_core(self._core, then_update=False)
+            if prop.is_pre_init and not prop.is_read_only:
+                prop.apply_to_core(
+                    self._core, then_update=False, on_err=self._raise_if_not_set
+                )
         self._core.initializeDevice(dev.name)
         dev.initialized = True
         if all(d is not dev for d in self._model.devices):
             self._read_focus_direction(dev)
         dev.apply_to_core(self._core)
+
+    def _raise_if_not_set(self, prop: Any, _: str, error: Exception) -> None:
+        # a device may refuse its own initial value, e.g. "Undefined"
+        if self._core.getProperty(prop.device_name, prop.name) != prop.value:
+            raise error
 
     def _create_available_pane(self) -> AvailableDevicesPane:
         """Return the pane listing the devices that can be added."""
@@ -922,7 +930,13 @@ class HardwareConfigWidget(QWidget):
     def _on_remove_requested(self, dev: Device) -> None:
         # removing a hub orphans its peripherals, so drop them too
         doomed = [d for d in self._model.devices if d.parent_label == dev.name]
-        for victim in (dev, *doomed):
+        for victim in (*doomed, dev):  # they may need the hub to shut down
+            # a label that was given again, or may be
+            self._renamed = {
+                old: new
+                for old, new in self._renamed.items()
+                if victim.name not in (old, new)
+            }
             self._model.devices = [d for d in self._model.devices if d is not victim]
             if self._failed.pop(victim, None) is None:
                 with _carry_on(f"unload {victim.name!r}"):
@@ -1036,10 +1050,17 @@ class HardwareConfigWidget(QWidget):
                 self._refresh_installed()
                 self._sync_roles()
             return
+        refused = False
         try:
-            prop.apply_to_core(self._core)
+            self._core.setProperty(prop.device_name, prop.name, value)
         except Exception as e:
+            refused = True
             self._warn(f"Failed to set {prop.name!r}:\n\n{e}")
+        with _carry_on(f"read {prop.name!r}"):
+            prop.value = self._core.getProperty(prop.device_name, prop.name)
+        # what is shown may be a device that uses this one, e.g. its port
+        if refused and (shown := self._installed.selected_device()) is not None:
+            self._show_installed(shown)
 
     def _rename_device(self, dev: Device, new_name: str) -> None:
         """Relabel an installed device.

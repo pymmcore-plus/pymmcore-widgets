@@ -250,6 +250,7 @@ class InstalledDevicesPane(QGroupBox):
 
         self._remove_btn = QPushButton("Remove")
         self._remove_btn.setProperty("variant", "danger")
+        self._remove_btn.setAutoDefault(False)
         self._remove_btn.setEnabled(False)
         self._remove_btn.clicked.connect(self._emit_remove)
 
@@ -290,6 +291,10 @@ class InstalledDevicesPane(QGroupBox):
         dev = self._table.selected_object()
         self._remove_btn.setEnabled(dev is not None)
         self.deviceSelected.emit(dev)
+
+    def selected_device(self) -> Device | None:
+        """Return the selected device, if any."""
+        return self._table.selected_object()
 
     def _emit_remove(self) -> None:
         if (dev := self._table.selected_object()) is not None:

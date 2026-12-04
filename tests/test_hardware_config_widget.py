@@ -22,6 +22,7 @@ from qtpy.QtWidgets import (
     QScrollArea,
     QStyle,
     QTableWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -734,7 +735,11 @@ def test_hub_with_any_label_has_peripherals(wdg: HardwareConfigWidget) -> None:
 def test_removing_a_hub_removes_its_peripherals(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
 ) -> None:
-    wdg._on_remove_requested(wdg.model.get_device("DHub"))
+    unload = global_mmcore.unloadDevice
+    with patch.object(global_mmcore, "unloadDevice", wraps=unload) as mock:
+        wdg._on_remove_requested(wdg.model.get_device("DHub"))
+    assert mock.call_count > 1
+    assert mock.call_args.args == ("DHub",)  # last
     remaining = set(global_mmcore.getLoadedDevices())
     assert not remaining & {"DHub", "Camera", "XY", "Z"}
     assert {"DHub1", "Z1"} <= remaining
@@ -1136,6 +1141,16 @@ def test_renaming_does_not_take_the_presets_of_another_device(
     global_mmcore.defineConfig("New", "A", "Objective", "State", "1")
     _rename(wdg, "Z", "Focus")
     assert _presets_of(global_mmcore, "Objective") >= {"New"}
+
+
+def test_removing_does_not_give_the_presets_to_another_device(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    _rename(wdg, "Camera", "Cam1")
+    camera = _add(wdg, "DCam", "Camera")
+    global_mmcore.defineConfig("New", "A", "Camera", "Gain", "1")
+    wdg._on_remove_requested(camera)
+    assert "New" not in global_mmcore.getAvailableConfigGroups()
 
 
 def test_rename_to_a_label_in_use(
@@ -2039,6 +2054,118 @@ def test_what_is_typed_is_set_before_finishing(
     qtbot.keyClicks(edit, "5000")
     qtbot.mouseClick(_button(wdg._setup, "Finish"), Qt.MouseButton.LeftButton)
     assert float(global_mmcore.getProperty("DCam", "MaximumExposureMs")) == 5000
+
+
+def test_enter_in_a_dialog_does_not_click_a_button(
+    global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    dialog = QDialog()
+    qtbot.addWidget(dialog)
+    wdg = HardwareConfigWidget(dialog, mmcore=global_mmcore)
+    QVBoxLayout(dialog).addWidget(wdg)
+    dialog.show()
+    _select_installed(wdg, "Camera")
+    _delete_old_widgets()
+    devices = global_mmcore.getLoadedDevices()
+    edit = next(e for e in wdg._setup.findChildren(QLineEdit) if e.text() == "Camera")
+    qtbot.keyClick(edit, Qt.Key.Key_Return)
+    assert global_mmcore.getLoadedDevices() == devices
+    for button in wdg.findChildren(QPushButton):
+        assert not button.autoDefault()
+
+
+def test_large_integer_limits(qtbot: QtBot) -> None:
+    prop = Property(
+        "Dev",
+        "Prop",
+        "3000000000",
+        has_limits=True,
+        upper_limit=2**32 - 1,
+        property_type=PropertyType.Integer,
+    )
+    editor = _editor_for(prop, Mock())
+    qtbot.addWidget(editor)
+    assert isinstance(editor, QLineEdit)
+    assert editor.text() == "3000000000"
+
+
+def test_value_that_is_not_allowed(qtbot: QtBot) -> None:
+    prop = Property("Dev", "Prop", "Undefined", allowed_values=("A", "B"))
+    values: list[str] = []
+    combo = _editor_for(prop, values.append)
+    qtbot.addWidget(combo)
+    assert combo.currentText() == ""
+    assert combo.placeholderText() == "Undefined"
+    combo.setCurrentText("A")
+    assert values == ["A"]
+
+
+def test_refused_value(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    _select_installed(wdg, "Camera")
+    gain = wdg.model.get_device("Camera").get_property("Gain")
+    with patch.object(wdg, "_show_installed") as show:
+        wdg._on_property_changed(gain, "1")
+        show.assert_not_called()
+        wdg._on_property_changed(gain, "99999")
+    warning.assert_called_once()
+    assert gain.value == global_mmcore.getProperty("Camera", "Gain") != "99999"
+    show.assert_called_once_with(wdg.model.get_device("Camera"))
+
+    # a device that can't be read either
+    broken = Mock(side_effect=RuntimeError("no answer"))
+    with patch.object(global_mmcore, "setProperty", broken):
+        with patch.object(global_mmcore, "getProperty", broken):
+            wdg._on_property_changed(gain, "1")
+    assert warning.call_count == 2
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_refused_setup_value(
+    wdg: HardwareConfigWidget,
+    global_mmcore: CMMCorePlus,
+    warning: Mock,
+    installed: bool,
+) -> None:
+    set_property = global_mmcore.setProperty
+
+    def refuse(device: str, prop: str, value: str) -> None:
+        if value == "666":
+            raise RuntimeError("refused")
+        set_property(device, prop, value)
+
+    if installed:
+        _select_installed(wdg, "Camera")
+        dev = wdg.model.get_device("Camera")
+    else:
+        dev = _begin_add_dcam(wdg)
+    with patch.object(global_mmcore, "setProperty", refuse):
+        prop = dev.get_property("MaximumExposureMs")
+        wdg._setup.propertyChanged.emit(prop, "666")
+        if not installed:
+            wdg._finish_add()
+    warning.assert_called_once()
+    assert "refused" in warning.call_args.args[2]
+    if installed:
+        assert dev in wdg._failed
+    else:
+        assert wdg._pending is dev
+
+
+def test_refused_initial_value(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    set_property = global_mmcore.setProperty
+
+    def refuse(device: str, prop: str, value: str) -> None:
+        if prop == "MaximumExposureMs":
+            raise RuntimeError("refused")
+        set_property(device, prop, value)
+
+    with patch.object(global_mmcore, "setProperty", refuse):
+        _add(wdg, "DCam", "Cam2")
+    warning.assert_not_called()
 
 
 def test_unsaved_changes_label(wdg: HardwareConfigWidget, tmp_path: Path) -> None:

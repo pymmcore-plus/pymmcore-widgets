@@ -53,11 +53,14 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
     if prop.allowed_values:
         combo = QComboBox()
         combo.addItems([str(v) for v in prop.allowed_values])
-        combo.setCurrentText(str(prop.value))
+        # shown even if it's not allowed, e.g. "Undefined" until one is chosen
+        combo.setPlaceholderText(str(prop.value))
+        combo.setCurrentIndex(combo.findText(str(prop.value)))
         combo.currentTextChanged.connect(on_change)
         return combo
 
-    if prop.has_limits and prop.property_type is PropertyType.Integer:
+    fits = all(abs(v) < 2**31 for v in (prop.lower_limit, prop.upper_limit))
+    if prop.has_limits and prop.property_type is PropertyType.Integer and fits:
         spin = QSpinBox()
         spin.setRange(int(prop.lower_limit), int(prop.upper_limit))
         with suppress(TypeError, ValueError):
@@ -177,6 +180,7 @@ class DeviceSetupPane(QGroupBox):
 
         row = QHBoxLayout()
         cancel = QPushButton("Cancel")
+        cancel.setAutoDefault(False)
         cancel.clicked.connect(self.addCancelled.emit)
         confirm = QPushButton("Finish")
         confirm.setProperty("variant", "primary")
@@ -280,6 +284,7 @@ class DeviceSetupPane(QGroupBox):
         self._add_btn = QPushButton(text)
         self._add_btn_icon = icon
         self._add_btn.setProperty("variant", "primary")
+        self._add_btn.setAutoDefault(False)
         self._add_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # as "Finish"
         self._add_btn.clicked.connect(callback)
         self._body_layout.addWidget(self._add_btn)
