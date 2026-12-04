@@ -358,12 +358,14 @@ def test_reloading_abandons_a_pending_add(
 
 
 def test_remove_device(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) -> None:
-    assert not wdg._installed._remove_btn.isEnabled()
+    assert wdg._setup._remove_btn is None
     _select_installed(wdg, "Camera")
-    wdg._installed._remove_btn.click()
+    assert wdg._setup._remove_btn is not None
+    wdg._setup._remove_btn.click()
     assert "Camera" not in global_mmcore.getLoadedDevices()
     assert "Camera" not in _installed_labels(wdg)
-    assert not wdg._installed._remove_btn.isEnabled()
+    assert wdg._setup._remove_btn is None  # nothing is shown
+    assert wdg._setup.title() == "Device Setup"
     assert wdg.isDirty()
 
 
@@ -558,10 +560,12 @@ def test_hub_offers_its_peripherals(wdg: HardwareConfigWidget, label: str) -> No
     _select_installed(wdg, label)
     button = wdg._setup._add_btn
     if label == "DHub":
-        # where the button to add a device is
+        # where the button to add a device is, before Remove
         assert button.text() == "Peripherals…"
-        layout = wdg._setup._body_layout
-        assert layout.itemAt(layout.count() - 1).widget() is button
+        footer = wdg._setup._footer
+        # after the stretch that keeps the buttons at the right
+        assert footer.itemAt(1).widget() is button
+        assert footer.itemAt(2).widget() is wdg._setup._remove_btn
     else:
         assert button is None
 

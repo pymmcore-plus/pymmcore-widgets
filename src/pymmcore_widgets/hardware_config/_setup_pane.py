@@ -26,6 +26,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from pymmcore_widgets._icons import StandardIcon
 from pymmcore_widgets._util import use_combo_row_height
 
 from ._panes import WARNING_COLOR, set_button_icon
@@ -164,10 +165,12 @@ class DeviceSetupPane(QGroupBox):
     # ("Port" property, label of the serial device, its library)
     portSelected = Signal(object, str, str)
     initializeRequested = Signal(object)  # installed device that failed to load
+    removeRequested = Signal(object)  # installed device
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._add_btn: QPushButton | None = None
+        self._remove_btn: QPushButton | None = None
 
         self._body = QWidget()
         self._body_layout = QVBoxLayout(self._body)
@@ -182,8 +185,13 @@ class DeviceSetupPane(QGroupBox):
         if (viewport := scroll.viewport()) is not None:
             viewport.setAutoFillBackground(False)
 
+        # the buttons, at the right below the scroll area so they are always visible
+        self._footer = QHBoxLayout()
+        self._footer.addStretch()
+
         layout = QVBoxLayout(self)
         layout.addWidget(scroll, 1)
+        layout.addLayout(self._footer)
 
         self.show_empty()
 
@@ -234,7 +242,6 @@ class DeviceSetupPane(QGroupBox):
         )
         self._add_port_properties(port_device)
 
-        row = QHBoxLayout()
         cancel = QPushButton("Cancel")
         cancel.setAutoDefault(False)
         cancel.clicked.connect(self.addCancelled.emit)
@@ -243,12 +250,10 @@ class DeviceSetupPane(QGroupBox):
         # take the focus, on macOS too, from an editor with something typed in it
         confirm.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         confirm.clicked.connect(self.addConfirmed.emit)
-        row.addStretch()
-        row.addWidget(cancel)
-        row.addWidget(confirm)
+        self._footer.addWidget(cancel)
+        self._footer.addWidget(confirm)
 
         self._body_layout.addStretch()
-        self._body_layout.addLayout(row)
         confirm.setDefault(True)  # of the dialog it's now in, if any
 
     def show_installed(
@@ -294,6 +299,7 @@ class DeviceSetupPane(QGroupBox):
                 lambda: self.initializeRequested.emit(dev),
                 "material-symbols:refresh-rounded",
             )
+            self._add_remove_button(dev)
             return
 
         # positions that can be given names, e.g. "10X" and "20X" for a turret
@@ -322,14 +328,26 @@ class DeviceSetupPane(QGroupBox):
             self._add_button(
                 "Peripherals…", lambda: self.peripheralsRequested.emit(dev)
             )
+        self._add_remove_button(dev)
 
     # ── building blocks ───────────────────────────────────────────
 
     def _reset(self, title: str) -> None:
-        """Clear the body and set the pane title."""
+        """Clear the body and the buttons, and set the pane title."""
         self.setTitle(title.replace("&", "&&"))  # not a mnemonic
         _clear_layout(self._body_layout)
-        self._add_btn = None
+        _clear_layout(self._footer)
+        self._footer.addStretch()
+        self._add_btn = self._remove_btn = None
+
+    def _add_remove_button(self, dev: Device) -> None:
+        """Add a button to remove `dev`, after the others."""
+        self._remove_btn = QPushButton("Remove")
+        self._remove_btn.setProperty("variant", "danger")
+        self._remove_btn.setAutoDefault(False)
+        self._remove_btn.clicked.connect(lambda: self.removeRequested.emit(dev))
+        self._footer.addWidget(self._remove_btn)
+        self._update_icon()
 
     def _add_button(
         self,
@@ -337,18 +355,21 @@ class DeviceSetupPane(QGroupBox):
         callback: Callable[[], None],
         icon: str = "material-symbols:add-link-rounded",
     ) -> None:
+        """Add the main button, before the others that are added after it."""
         self._add_btn = QPushButton(text)
         self._add_btn_icon = icon
         self._add_btn.setProperty("variant", "primary")
         self._add_btn.setAutoDefault(False)
         self._add_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # as "Finish"
         self._add_btn.clicked.connect(callback)
-        self._body_layout.addWidget(self._add_btn)
+        self._footer.addWidget(self._add_btn)
         self._update_icon()
 
     def _update_icon(self) -> None:
         if (button := self._add_btn) is not None:
             set_button_icon(button, self._add_btn_icon, self.palette())
+        if (button := self._remove_btn) is not None:
+            set_button_icon(button, StandardIcon.DELETE, self.palette())
 
     def changeEvent(self, a0: QEvent | None) -> None:
         super().changeEvent(a0)

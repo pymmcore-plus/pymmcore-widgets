@@ -238,7 +238,6 @@ class InstalledDevicesPane(QGroupBox):
     """Devices currently part of the configuration."""
 
     deviceSelected = Signal(object)  # Device | None
-    removeRequested = Signal(object)  # Device
 
     HEADERS = ("Label", "Adapter", "Type")
 
@@ -248,19 +247,8 @@ class InstalledDevicesPane(QGroupBox):
         self._table = _DeviceTable(self.HEADERS)
         self._table.itemSelectionChanged.connect(self._on_selection_changed)
 
-        self._remove_btn = QPushButton("Remove")
-        self._remove_btn.setProperty("variant", "danger")
-        self._remove_btn.setAutoDefault(False)
-        self._remove_btn.setEnabled(False)
-        self._remove_btn.clicked.connect(self._emit_remove)
-
-        bottom = QHBoxLayout()
-        bottom.addStretch()
-        bottom.addWidget(self._remove_btn)
-
         layout = QVBoxLayout(self)
         layout.addWidget(self._table, 1)
-        layout.addLayout(bottom)
 
     def set_devices(
         self, devices: Sequence[Device], errors: Mapping[Device, str]
@@ -288,17 +276,11 @@ class InstalledDevicesPane(QGroupBox):
         self._table.clearSelection()
 
     def _on_selection_changed(self) -> None:
-        dev = self._table.selected_object()
-        self._remove_btn.setEnabled(dev is not None)
-        self.deviceSelected.emit(dev)
+        self.deviceSelected.emit(self._table.selected_object())
 
     def selected_device(self) -> Device | None:
         """Return the selected device, if any."""
         return self._table.selected_object()
-
-    def _emit_remove(self) -> None:
-        if (dev := self._table.selected_object()) is not None:
-            self.removeRequested.emit(dev)
 
 
 class CoreRolesPane(QGroupBox):
