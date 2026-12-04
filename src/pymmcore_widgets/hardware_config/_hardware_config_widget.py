@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from pymmcore_plus.model import AvailableDevice, Property
-    from qtpy.QtGui import QCloseEvent, QResizeEvent, QShowEvent
+    from qtpy.QtGui import QCloseEvent, QHideEvent, QResizeEvent, QShowEvent
 
 CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
 
@@ -455,6 +455,12 @@ class HardwareConfigWidget(QWidget):
             total = sum(self._SPLIT)
             self._splitter.setSizes([width * part // total for part in self._SPLIT])
             self._details.setSizes([self._details.height() // 2] * 2)
+
+    def hideEvent(self, a0: QHideEvent | None) -> None:
+        # e.g. in another tab, where the core would have a device not initialized
+        if a0 is not None and not a0.spontaneous():  # not if minimized
+            self._cancel_add()
+        super().hideEvent(a0)
 
     def changeEvent(self, a0: QEvent | None) -> None:
         super().changeEvent(a0)

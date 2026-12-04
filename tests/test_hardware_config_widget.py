@@ -1869,6 +1869,20 @@ def test_closing_cancels_adding(
     assert pending.name not in global_mmcore.getLoadedDevices()
 
 
+def test_leaving_the_tab_cancels_adding(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    wdg.show()
+    pending = _begin_add_dcam(wdg)
+    wdg.hide()
+    assert wdg._pending is None
+    assert pending.name not in global_mmcore.getLoadedDevices()
+    wdg.show()
+    _delete_old_widgets()
+    assert _button(wdg._setup, "Add Device")  # can be started again
+    assert not wdg.isDirty()
+
+
 def test_edits_are_compared_to_the_saved_file(
     wdg: HardwareConfigWidget, tmp_path: Path
 ) -> None:
