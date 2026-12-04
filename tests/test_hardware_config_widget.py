@@ -2585,6 +2585,10 @@ class _Pane(AvailableDevicesPane):
         return f"{library}!", adapter, dev_type
 
 
+class _SetupPane(DeviceSetupPane):
+    pass
+
+
 class _App(HardwareConfigWidget):
     """A widget that records the calls to its hooks."""
 
@@ -2621,6 +2625,9 @@ class _App(HardwareConfigWidget):
     def _create_available_pane(self) -> AvailableDevicesPane:
         return _Pane()
 
+    def _create_setup_pane(self) -> DeviceSetupPane:
+        return _SetupPane()
+
 
 EXTRA = AvailableDevice(
     library="Extra", adapter_name="ExtraDev", device_type=DeviceType.Generic
@@ -2644,6 +2651,12 @@ def test_available_hooks(app: _App) -> None:
     app.show()
     assert extra.isVisible()
     assert extra.mapTo(app, extra.rect().topLeft()).y() > app._available.geometry().y()
+
+
+def test_setup_pane_hook(app: _App) -> None:
+    assert isinstance(app._setup, _SetupPane)
+    _select_installed(app, "Z")
+    assert app._setup.title() == "Z"
 
 
 def test_load_hooks(app: _App) -> None:

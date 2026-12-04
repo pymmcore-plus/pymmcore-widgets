@@ -123,9 +123,9 @@ class HardwareConfigWidget(QWidget):
     -----
     An application can subclass this widget and override `_confirm_load`,
     `_load_into_core`, `_confirm_save`, `_write_config`, `_list_available`,
-    `_initialize_device` and `_create_available_pane`. The last one and
-    `_list_available` are called while the widget is being created. Widgets added to
-    `_available_layout` show below the available devices.
+    `_initialize_device`, `_create_available_pane` and `_create_setup_pane`. The
+    last two and `_list_available` are called while the widget is being created.
+    Widgets added to `_available_layout` show below the available devices.
     """
 
     dirtyChanged = Signal(bool)
@@ -159,7 +159,7 @@ class HardwareConfigWidget(QWidget):
         self._available = self._create_available_pane()
         self._installed = InstalledDevicesPane()
         self._roles = CoreRolesPane()
-        self._setup = DeviceSetupPane()
+        self._setup = self._create_setup_pane()
         self._overlay = BusyOverlay(self)
 
         available = QWidget()
@@ -448,6 +448,10 @@ class HardwareConfigWidget(QWidget):
     def _create_available_pane(self) -> AvailableDevicesPane:
         """Return the pane listing the devices that can be added."""
         return AvailableDevicesPane()
+
+    def _create_setup_pane(self) -> DeviceSetupPane:
+        """Return the pane setting up the selected device."""
+        return DeviceSetupPane()
 
     # ------------------------- Qt events -------------------------
 

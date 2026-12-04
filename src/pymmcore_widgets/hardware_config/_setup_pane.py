@@ -343,7 +343,7 @@ class DeviceSetupPane(QGroupBox):
     def _add_remove_button(self, dev: Device) -> None:
         """Add a button to remove `dev`, after the others."""
         self._remove_btn = QPushButton("Remove")
-        self._remove_btn.setProperty("variant", "danger")
+        self._remove_btn.setProperty("variant", "primary")
         self._remove_btn.setAutoDefault(False)
         self._remove_btn.clicked.connect(lambda: self.removeRequested.emit(dev))
         self._footer.addWidget(self._remove_btn)
