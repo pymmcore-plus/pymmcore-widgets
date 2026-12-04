@@ -171,6 +171,8 @@ class DeviceSetupPane(QGroupBox):
         super().__init__(parent)
         self._add_btn: QPushButton | None = None
         self._remove_btn: QPushButton | None = None
+        # the installed device the buttons act on, and whether it failed
+        self._buttons_for: tuple[Device, bool] | None = None
 
         self._body = QWidget()
         self._body_layout = QVBoxLayout(self._body)
@@ -268,7 +270,15 @@ class DeviceSetupPane(QGroupBox):
         Those are not the runtime properties shown by a property browser. If the
         device failed to load with an `error`, only what may fix it is shown.
         """
-        self._reset(dev.name)
+        # the same buttons, e.g. after a rename, which a click on one of them can
+        # cause: it would be deleted before the click is over
+        buttons_for = (dev, bool(error))
+        old = self._buttons_for
+        keep = old is not None and old[0] is dev and old[1] == bool(error)
+        self._reset(dev.name, keep_buttons=keep)
+        if not keep:
+            self._buttons_for = buttons_for
+            self._add_installed_buttons(dev, error)
         self._add_info(dev)
         self._add_description(dev.description)
         if error:
@@ -294,12 +304,6 @@ class DeviceSetupPane(QGroupBox):
         if error:
             self._add_port_properties(port_device)
             self._body_layout.addStretch()
-            self._add_button(
-                "Initialize",
-                lambda: self.initializeRequested.emit(dev),
-                "material-symbols:refresh-rounded",
-            )
-            self._add_remove_button(dev)
             return
 
         # positions that can be given names, e.g. "10X" and "20X" for a turret
@@ -324,27 +328,43 @@ class DeviceSetupPane(QGroupBox):
             self._add_form().addRow("Delay:", delay)
 
         self._body_layout.addStretch()
-        if dev.device_type is DeviceType.Hub:
+
+    # ── building blocks ───────────────────────────────────────────
+
+    def _reset(self, title: str, *, keep_buttons: bool = False) -> None:
+        """Clear the body and, unless asked to keep them, the buttons.
+
+        Then set the pane title.
+        """
+        self.setTitle(title.replace("&", "&&"))  # not a mnemonic
+        _clear_layout(self._body_layout)
+        if keep_buttons:
+            return
+        _clear_layout(self._footer)
+        self._footer.addStretch()
+        self._add_btn = self._remove_btn = None
+        self._buttons_for = None
+
+    def _add_installed_buttons(self, dev: Device, error: str) -> None:
+        if error:
+            self._add_button(
+                "Initialize",
+                lambda: self.initializeRequested.emit(dev),
+                "material-symbols:refresh-rounded",
+            )
+        elif dev.device_type is DeviceType.Hub:
             self._add_button(
                 "Peripherals…", lambda: self.peripheralsRequested.emit(dev)
             )
         self._add_remove_button(dev)
-
-    # ── building blocks ───────────────────────────────────────────
-
-    def _reset(self, title: str) -> None:
-        """Clear the body and the buttons, and set the pane title."""
-        self.setTitle(title.replace("&", "&&"))  # not a mnemonic
-        _clear_layout(self._body_layout)
-        _clear_layout(self._footer)
-        self._footer.addStretch()
-        self._add_btn = self._remove_btn = None
 
     def _add_remove_button(self, dev: Device) -> None:
         """Add a button to remove `dev`, after the others."""
         self._remove_btn = QPushButton("Remove")
         self._remove_btn.setProperty("variant", "primary")
         self._remove_btn.setAutoDefault(False)
+        # as the others, on macOS too: what is typed is applied first
+        self._remove_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._remove_btn.clicked.connect(lambda: self.removeRequested.emit(dev))
         self._footer.addWidget(self._remove_btn)
         self._update_icon()

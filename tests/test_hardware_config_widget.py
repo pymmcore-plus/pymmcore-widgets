@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
 from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, PropertyType
@@ -11,6 +11,7 @@ from pymmcore_plus.model import AvailableDevice, Device, Microscope, Property
 from pytestqt.exceptions import TimeoutError as QtTimeoutError
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPainter, QPaintEvent, QPalette
+from qtpy.QtTest import QTest
 from qtpy.QtWidgets import (
     QApplication,
     QComboBox,
@@ -85,9 +86,21 @@ def peripheral_setup() -> Iterator[Mock]:
 
 @pytest.fixture(autouse=True)
 def question() -> Iterator[Mock]:
-    """Discard unsaved edits without asking, e.g. when the widget is closed."""
-    discard = QMessageBox.StandardButton.Discard
-    with patch.object(QMessageBox, "question", return_value=discard) as mock:
+    """Discard unsaved edits without asking, e.g. when the widget is closed.
+
+    And say yes to the other questions, e.g. to remove a device.
+    """
+    buttons = QMessageBox.StandardButton
+
+    def answer(*args: object) -> object:
+        offered = args[3]
+        assert isinstance(offered, buttons)
+        if mock.return_value == buttons.Discard and not offered & buttons.Discard:
+            return buttons.Yes
+        return DEFAULT  # what the test asks, if anything
+
+    with patch.object(QMessageBox, "question", return_value=buttons.Discard) as mock:
+        mock.side_effect = answer
         yield mock
 
 
@@ -367,6 +380,62 @@ def test_remove_device(wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus) ->
     assert wdg._setup._remove_btn is None  # nothing is shown
     assert wdg._setup.title() == "Device Setup"
     assert wdg.isDirty()
+
+
+def test_remove_is_confirmed(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, question: Mock
+) -> None:
+    question.return_value = QMessageBox.StandardButton.Cancel
+    wdg._on_remove_requested(wdg.model.get_device("DHub"))
+    assert "DHub" in _installed_labels(wdg)
+    assert "Camera" in global_mmcore.getLoadedDevices()
+    assert not wdg.isDirty()
+
+    text = question.call_args.args[2]
+    assert text.startswith("Remove 'DHub'?")
+    assert "Camera, Dichroic" in text  # its peripherals
+    assert "Channel" in text and "pixel sizes" in text  # presets
+
+
+def test_remove_right_after_typing_a_label(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    _select_installed(wdg, "Camera")
+    _delete_old_widgets()
+    edit = next(e for e in wdg._setup.findChildren(QLineEdit) if e.text() == "Camera")
+    button = wdg._setup._remove_btn
+    edit.setText("Cam2")
+    # the press takes the focus from the label, which renames the device
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    edit.editingFinished.emit()
+    _delete_old_widgets()
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+    assert not {"Camera", "Cam2"} & set(_installed_labels(wdg))
+    assert not {"Camera", "Cam2"} & set(global_mmcore.getLoadedDevices())
+
+
+def test_buttons_are_kept_for_the_same_device(wdg: HardwareConfigWidget) -> None:
+    _select_installed(wdg, "DHub")
+    buttons = (wdg._setup._add_btn, wdg._setup._remove_btn)
+    _rename(wdg, "DHub", "Hub")
+    assert (wdg._setup._add_btn, wdg._setup._remove_btn) == buttons
+    assert wdg._setup.title() == "Hub"
+
+    _select_installed(wdg, "Camera")
+    assert wdg._setup._add_btn is None  # no Peripherals…
+    assert wdg._setup._remove_btn not in buttons
+
+
+def test_removing_and_adding_a_device_again_is_no_edit(
+    wdg: HardwareConfigWidget,
+) -> None:
+    for label in ("WheelA", "WheelB"):
+        _add(wdg, "DWheel", label)
+    wdg._mark_clean()
+    wdg._on_remove_requested(wdg.model.get_device("WheelA"))
+    assert wdg.isDirty()
+    _add(wdg, "DWheel", "WheelA")  # now after WheelB
+    assert not wdg.isDirty()
 
 
 def _presets_of(core: CMMCorePlus, label: str) -> set[str]:
@@ -1062,6 +1131,45 @@ def test_only_the_setup_properties_of_a_port_are_shown(
     assert "Exposure:" not in labels  # not saved
 
 
+@pytest.mark.parametrize("failed", ["Dev2", "DCam"])
+def test_cancelled_add_gives_a_shared_port_its_settings_back(
+    wdg: HardwareConfigWidget,
+    global_mmcore: CMMCorePlus,
+    warning: Mock,
+    tmp_path: Path,
+    failed: str,
+) -> None:
+    core = global_mmcore
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+    assert wdg.saveTo(str(tmp_path / "saved.cfg"))
+
+    setting = _begin_add_on_port(wdg, "Dev2")
+    wdg._setup.propertyChanged.emit(setting, "5000")
+    initialize = core.initializeDevice
+    failures = []
+
+    def initialize_and_fail_once(name: str) -> None:
+        initialize(name)
+        if name == failed and not failures:
+            failures.append(name)
+            raise RuntimeError("no")
+
+    with patch.object(core, "initializeDevice", initialize_and_fail_once):
+        wdg._finish_add()
+    warning.assert_called_once()
+    assert wdg._pending is not None
+    # for the devices that use it: at once if it failed, or when cancelled
+    assert _port_setting(core) == (5000 if failed == "Dev2" else 10000)
+    wdg._cancel_add()
+    assert _port_setting(core) == 10000
+    saved = wdg.model.get_device("DCam").get_property("MaximumExposureMs")
+    assert float(saved.value) == 10000
+    assert "DCam" in core.getLoadedDevices()
+    assert not wdg._failed
+    assert not wdg.isDirty()
+
+
 def test_cancelling_does_not_change_a_shared_port(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
 ) -> None:
@@ -1275,6 +1383,17 @@ def test_removing_does_not_give_the_presets_to_another_device(
     global_mmcore.defineConfig("New", "A", "Camera", "Gain", "1")
     wdg._on_remove_requested(camera)
     assert "New" not in global_mmcore.getAvailableConfigGroups()
+
+
+def test_failed_rename_is_not_reported_as_done(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock, qtbot: QtBot
+) -> None:
+    with (
+        _fail(global_mmcore, "Focus"),
+        qtbot.assertNotEmitted(wdg.statusMessage),
+    ):
+        _rename(wdg, "Z", "Focus")
+    assert "Failed to rename 'Z'" in warning.call_args.args[2]
 
 
 def test_rename_to_a_label_in_use(
@@ -1620,6 +1739,28 @@ def test_failure_is_in_the_warning_color(
     # as a theme may do for every widget
     label.setPalette(QApplication.palette())
     assert label.palette().color(QPalette.ColorRole.WindowText) == color
+
+
+def test_peripherals_of_a_hub_that_fails_are_not_loaded(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path, warning: Mock
+) -> None:
+    hub = "Device,DHub,DemoCamera,DHub\n"
+    cfg = tmp_path / "hub.cfg"
+    text = Path(TEST_CONFIG).read_text()
+    assert hub in text
+    cfg.write_text(text.replace(hub, "Device,DHub,DemoCamera,DHub-missing\n"))
+    wdg.loadFile(str(cfg))
+    peripherals = {d.name for d in wdg.model.devices if d.parent_label == "DHub"}
+    assert "Camera" in peripherals
+    assert {d.name for d in wdg._failed} == {"DHub", *peripherals}
+    assert not peripherals & set(global_mmcore.getLoadedDevices())
+    camera = wdg.model.get_device("Camera")
+    assert wdg._failed[camera] == "Its hub, 'DHub', failed to initialize."
+
+    # nor one of them alone
+    wdg._retry_device(camera)
+    assert "Camera" not in global_mmcore.getLoadedDevices()
+    assert "Its hub, 'DHub'" in warning.call_args.args[2]
 
 
 def test_failed_device_can_be_fixed(
