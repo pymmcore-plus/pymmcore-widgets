@@ -670,7 +670,8 @@ class HardwareConfigWidget(QWidget):
                 # of a stage, pymmcore-plus has something else there
                 dev.labels if dev.device_type is DeviceType.State else (),
             )
-            for dev in self._model.devices
+            # by label: a device removed and added again goes to the end
+            for dev in sorted(self._model.devices, key=lambda d: d.name)
         ]
         return devices, self._default_roles.copy(), preset_settings(self._core)
 
