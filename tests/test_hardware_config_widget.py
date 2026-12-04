@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
 import pytest
-from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection
+from pymmcore_plus import CMMCorePlus, DeviceType, FocusDirection, PropertyType
 from pymmcore_plus.model import AvailableDevice, Device, Microscope, Property
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 from qtpy.QtGui import QColor, QPainter, QPaintEvent, QPalette
@@ -35,12 +35,12 @@ from pymmcore_widgets.hardware_config._peripherals import (
     PeripheralsDialog,
     PeripheralSetupDialog,
 )
-from pymmcore_widgets.hardware_config._setup_pane import DeviceSetupPane
+from pymmcore_widgets.hardware_config._setup_pane import DeviceSetupPane, _editor_for
 
 from .conftest import TEST_CONFIG
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from pytestqt.qtbot import QtBot
 
@@ -670,6 +670,46 @@ def test_peripherals_are_set_up_before_they_are_initialized(
         assert float(value) == 5000
 
 
+@pytest.mark.parametrize("label", ["XY", "", "a,b", "DShutter"])
+def test_peripherals_need_a_label_of_their_own(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock, label: str
+) -> None:
+    # "DShutter" is given to two of them
+    for installed in ("Camera", "Shutter"):
+        wdg._on_remove_requested(wdg.model.get_device(installed))
+    before = set(_installed_labels(wdg))
+
+    def choose(dialog: PeripheralsDialog) -> int:
+        for row in range(dialog._table.rowCount()):
+            adapter = dialog._table.item(row, 1).text()
+            if adapter in ("DCam", "DShutter"):
+                dialog._table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+            if adapter == "DCam":
+                dialog._table.item(row, 0).setText(f" {label} ")
+        return QDialog.DialogCode.Accepted
+
+    with patch.object(PeripheralsDialog, "exec", choose):
+        wdg._add_peripherals(wdg.model.get_device("DHub"))
+    warning.assert_called_once()
+    installed = before | {"DShutter"}
+    assert set(_installed_labels(wdg)) == installed
+    assert set(global_mmcore.getLoadedDevices()) == installed | {"Core"}
+
+
+def test_added_hub_is_an_edit_before_its_peripherals_are_chosen(
+    wdg: HardwareConfigWidget,
+) -> None:
+    dirty: list[bool] = []
+
+    def choose(dialog: PeripheralsDialog) -> int:
+        dirty.append(wdg.isDirty())
+        return QDialog.DialogCode.Rejected
+
+    with patch.object(PeripheralsDialog, "exec", choose):
+        _add(wdg, "DHub", "DHub-2")
+    assert dirty == [True]
+
+
 def test_hub_without_peripherals(wdg: HardwareConfigWidget, warning: Mock) -> None:
     with patch.object(Device, "available_peripherals", return_value=[]):
         wdg._add_peripherals(wdg.model.get_device("DHub"))
@@ -904,7 +944,9 @@ def test_renaming_updates_the_references(
 ) -> None:
     camera = wdg.model.get_device("Camera")
     camera.properties.append(_PortProperty("Camera", "Port", "DHub", is_pre_init=True))
-    _rename(wdg, "DHub", "Hub")
+    # reading the camera again would drop its property, which the core has not
+    with patch.object(wdg, "_initialize_device"):
+        _rename(wdg, "DHub", "Hub")
     assert global_mmcore.getParentLabel("XY") == "Hub"
     assert wdg.model.get_device("XY").parent_label == "Hub"
     assert camera.port == "Hub"
@@ -940,6 +982,25 @@ def test_renaming_updates_the_presets(
     assert "Objective,State" not in cfg.read_text()
 
 
+def test_pixel_sizes_keep_all_their_values(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
+) -> None:
+    core = global_mmcore
+    if not hasattr(core, "setPixelSizeOptimalZUm"):
+        pytest.skip("not in this version of MMCore")
+    core.setPixelSizeOptimalZUm("Res10x", 2.5)
+    core.setPixelSizedxdz("Res10x", 0.3)
+    core.setPixelSizedydz("Res10x", 0.4)
+    _rename(wdg, "Objective", "Turret")
+    assert core.getPixelSizeOptimalZUm("Res10x") == 2.5
+    assert core.getPixelSizedxdz("Res10x") == 0.3
+    assert core.getPixelSizedydz("Res10x") == 0.4
+
+    cfg = tmp_path / "pixels.cfg"
+    assert wdg.saveTo(str(cfg))
+    assert _reload(cfg).getPixelSizeOptimalZUm("Res10x") == 2.5
+
+
 def test_renaming_does_not_take_the_presets_of_another_device(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
 ) -> None:
@@ -957,6 +1018,98 @@ def test_rename_to_a_label_in_use(
     warning.assert_called_once()
     assert global_mmcore.getDeviceName("XY") == "DXYStage"
     assert "Z" in _installed_labels(wdg)
+
+
+@pytest.mark.parametrize("label", ["a,b", "core"])
+def test_rename_to_an_invalid_label(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock, label: str
+) -> None:
+    presets = _presets_of(global_mmcore, "Emission")
+    _rename(wdg, "Emission", label)
+    warning.assert_called_once()
+    assert "Emission" in _installed_labels(wdg)
+    assert "Emission" in global_mmcore.getLoadedDevices()
+    assert _presets_of(global_mmcore, "Emission") == presets
+    assert not wdg.isDirty()
+
+
+def test_renaming_keeps_the_current_values(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    global_mmcore.setProperty("Emission", "State", "4")
+    global_mmcore.setProperty("Camera", "Binning", "2")
+    _rename(wdg, "Emission", "Wheel")
+    _rename(wdg, "Camera", "Camera2")
+    assert global_mmcore.getProperty("Wheel", "State") == "4"
+    assert global_mmcore.getProperty("Camera2", "Binning") == "2"
+
+
+def test_stage_without_a_focus_direction(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    with patch.object(
+        global_mmcore, "getFocusDirection", side_effect=RuntimeError("no")
+    ):
+        wdg.reloadModel()
+    assert wdg.model.get_device("Z").focus_direction is FocusDirection.Unknown
+
+
+@pytest.mark.parametrize("peripheral", [False, True])
+def test_added_stage_keeps_the_focus_direction_of_its_adapter(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, peripheral: bool
+) -> None:
+    core = global_mmcore
+    wdg._on_remove_requested(wdg.model.get_device("Z"))
+
+    def choose(dialog: PeripheralsDialog) -> int:
+        for row in range(dialog._table.rowCount()):
+            if dialog._table.item(row, 1).text() == "DStage":
+                dialog._table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+                dialog._table.item(row, 0).setText("New")
+        return QDialog.DialogCode.Accepted
+
+    toward = FocusDirection.TowardSample
+    with (
+        patch.object(core, "getFocusDirection", return_value=int(toward)),
+        patch.object(core, "setFocusDirection") as set_direction,
+        patch.object(PeripheralsDialog, "exec", choose),
+    ):
+        if peripheral:
+            wdg._add_peripherals(wdg.model.get_device("DHub"))
+        else:
+            _add(wdg, "DStage", "New")
+    assert [call.args for call in set_direction.call_args_list] == [("New", toward)]
+    assert wdg.model.get_device("New").focus_direction == toward
+
+
+def test_renaming_a_stage_keeps_its_focus_direction(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    global_mmcore.setFocusDirection("Z", FocusDirection.AwayFromSample)
+    wdg.reloadModel()
+    _rename(wdg, "Z", "Focus")
+    direction = global_mmcore.getFocusDirection("Focus")
+    assert direction == FocusDirection.AwayFromSample
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_renaming_a_port_reloads_the_devices_connected_to_it(
+    wdg: HardwareConfigWidget, warning: Mock, fails: bool
+) -> None:
+    camera = wdg.model.get_device("Camera")
+    camera.properties.append(_PortProperty("Camera", "Port", "DHub", is_pre_init=True))
+    initialized: list[str] = []
+
+    def initialize(dev: Device, *, reload: bool = False) -> None:
+        initialized.append(dev.name)
+        if fails and dev is camera:
+            raise RuntimeError("no")
+
+    with patch.object(wdg, "_initialize_device", initialize):
+        _rename(wdg, "DHub", "Hub")
+    assert initialized == ["Hub", "Camera"]
+    assert (camera in wdg._failed) is fails
+    assert warning.called is fails
 
 
 def test_failed_rename_can_be_retried(
@@ -1208,7 +1361,6 @@ def test_focus_direction(
     assert _focus_direction_combo(wdg) is None
 
 
-@_needs("PLUS-1 (the model reads the focus direction)")
 def test_focus_direction_is_read_from_the_core(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
 ) -> None:
@@ -1255,14 +1407,41 @@ def test_default_devices(
     assert global_mmcore.getFocusDevice() == "Z"
 
 
-def test_default_devices_follow_the_core(
-    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+def test_default_devices_do_not_follow_the_core(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
 ) -> None:
-    # the core reports these from its native callback, so not synchronously
+    core = global_mmcore
+    wdg.show()
+    wdg.hide()
+    # e.g. by a preset
+    core.setFocusDevice("Z1")
+    core.setAutoShutter(False)
+    wdg.show()
+    assert wdg._roles._combos["Focus"].currentText() == "Z"
+    assert wdg._roles._auto_shutter.currentText() == "Enabled"
+
+    wdg._on_remove_requested(_add(wdg, "DShutter", "Added"))
+    assert not wdg.isDirty()
+    wdg._on_delay_changed(wdg.model.get_device("Emission"), 5)
+    _rename(wdg, "Z", "Focus")
+    assert wdg._roles._combos["Focus"].currentText() == "Focus"
+    assert core.getFocusDevice() == "Z1"  # still in use
+
+    cfg = tmp_path / "saved.cfg"
+    assert wdg.saveTo(str(cfg))
+    assert core.getFocusDevice() == "Z1"
+    reloaded = _reload(cfg)
+    assert reloaded.getFocusDevice() == "Focus"
+    assert reloaded.getAutoShutter()
+
+
+def test_default_device_that_is_removed(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
     global_mmcore.setFocusDevice("Z1")
-    qtbot.waitUntil(lambda: wdg._roles._combos["Focus"].currentText() == "Z1")
-    global_mmcore.setAutoShutter(False)
-    qtbot.waitUntil(lambda: wdg._roles._auto_shutter.currentText() == "Disabled")
+    wdg._on_remove_requested(wdg.model.get_device("Z"))
+    assert wdg._roles._combos["Focus"].currentText() == "Z1"
+    assert global_mmcore.getFocusDevice() == "Z1"
 
 
 def test_failed_default_device(
@@ -1384,7 +1563,6 @@ def test_save_config(
 ) -> None:
     # edited elsewhere
     global_mmcore.defineConfig("NewGroup", "NewPreset", "Camera", "Binning", "2")
-    global_mmcore.setFocusDevice("Z1")
     wdg._set_dirty(True)
 
     cfg = str(tmp_path / "saved.cfg")
@@ -1399,7 +1577,6 @@ def test_save_config(
     core.loadSystemConfiguration(cfg)
     assert core.getLoadedDevices() == global_mmcore.getLoadedDevices()
     assert core.getAvailableConfigs("NewGroup") == ("NewPreset",)
-    assert core.getFocusDevice() == "Z1"
     assert core.getAvailablePixelSizeConfigs()
     core.unloadAllDevices()
 
@@ -1457,6 +1634,270 @@ def test_dirty_changed_is_emitted_once_per_change(
     assert wdg.saveTo(str(tmp_path / "saved.cfg"))
     assert wdg.saveTo(str(tmp_path / "saved.cfg"))
     assert changes == [True, False]
+
+
+def _set_max_exposure(wdg: HardwareConfigWidget, value: str) -> None:
+    prop = wdg.model.get_device("Camera").get_property("MaximumExposureMs")
+    wdg._setup.propertyChanged.emit(prop, value)
+
+
+UNDOABLE: dict[str, tuple[Callable[[HardwareConfigWidget], object], ...]] = {
+    "add": (
+        lambda w: _add(w, "DShutter", "Added"),
+        lambda w: w._on_remove_requested(w.model.get_device("Added")),
+    ),
+    "rename": (
+        lambda w: w._rename_device(w.model.get_device("Emission"), "New"),
+        lambda w: w._rename_device(w.model.get_device("New"), "Emission"),
+    ),
+    "delay": (
+        lambda w: w._on_delay_changed(w.model.get_device("Z"), 5.0),
+        lambda w: w._on_delay_changed(w.model.get_device("Z"), 0.0),
+    ),
+    "state label": (
+        lambda w: w._on_state_label_changed(w.model.get_device("Emission"), 0, "New"),
+        lambda w: w._on_state_label_changed(
+            w.model.get_device("Emission"), 0, "Chroma-HQ620"
+        ),
+    ),
+    "focus direction": (
+        lambda w: w._on_focus_direction_changed(
+            w.model.get_device("Z"), FocusDirection.TowardSample
+        ),
+        lambda w: w._on_focus_direction_changed(
+            w.model.get_device("Z"), FocusDirection.Unknown
+        ),
+    ),
+    "role": (
+        lambda w: w._on_role_changed("Focus", "Z1"),
+        lambda w: w._on_role_changed("Focus", "Z"),
+    ),
+    "XY stage role": (
+        lambda w: w._on_role_changed("XYStage", ""),
+        lambda w: w._on_role_changed("XYStage", "XY"),
+    ),
+    "pre-init property": (
+        lambda w: _set_max_exposure(w, "5000"),
+        lambda w: _set_max_exposure(w, "10000"),
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", UNDOABLE)
+def test_undoing_an_edit_leaves_nothing_to_save(
+    wdg: HardwareConfigWidget, warning: Mock, edit: str
+) -> None:
+    changes: list[bool] = []
+    wdg.dirtyChanged.connect(changes.append)
+    do, undo = UNDOABLE[edit]
+    do(wdg)
+    assert wdg.isDirty()
+    undo(wdg)
+    assert not wdg.isDirty()
+    assert changes == [True, False]
+    warning.assert_not_called()
+
+
+def test_undoing_one_of_two_edits_leaves_one_to_save(
+    wdg: HardwareConfigWidget,
+) -> None:
+    wdg._on_role_changed("Focus", "Z1")
+    added = _add(wdg, "DShutter", "Added")
+    wdg._on_remove_requested(added)
+    assert wdg.isDirty()
+    wdg._on_role_changed("Focus", "Z")
+    assert not wdg.isDirty()
+
+
+def test_edit_is_undone_by_initializing(wdg: HardwareConfigWidget) -> None:
+    camera = wdg.model.get_device("Camera")
+    _select_installed(wdg, "Camera")
+    with patch.object(wdg, "_initialize_device", side_effect=RuntimeError("no")):
+        _set_max_exposure(wdg, "5000")
+    assert camera in wdg._failed
+    assert wdg.isDirty()
+    _set_max_exposure(wdg, "10000")
+    wdg._retry_device(camera)
+    assert camera not in wdg._failed
+    assert not wdg.isDirty()
+
+
+def test_initializing_is_no_edit(
+    wdg: HardwareConfigWidget, broken: Path, warning: Mock
+) -> None:
+    wdg.loadFile(str(broken))
+    camera = wdg.model.get_device("Camera")
+    camera.adapter_name = "DCam"
+    wdg._mark_clean()
+    wdg._retry_device(camera)
+    assert camera not in wdg._failed
+    assert not wdg.isDirty()
+
+
+def test_closing_cancels_adding(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    pending = _begin_add_dcam(wdg)
+    wdg.close()
+    assert pending.name not in global_mmcore.getLoadedDevices()
+
+
+def test_edits_are_compared_to_the_saved_file(
+    wdg: HardwareConfigWidget, tmp_path: Path
+) -> None:
+    wdg._on_role_changed("Focus", "Z1")
+    assert wdg.saveTo(str(tmp_path / "saved.cfg"))
+    wdg._on_role_changed("Focus", "Z")
+    assert wdg.isDirty()
+    wdg._on_role_changed("Focus", "Z1")
+    assert not wdg.isDirty()
+
+
+def test_adding_back_a_device_does_not_bring_back_its_presets(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    assert _presets_of(global_mmcore, "Emission")
+    emission = wdg.model.get_device("Emission")
+    wdg._on_remove_requested(emission)
+    _add(wdg, emission.adapter_name, "Emission")
+    assert not _presets_of(global_mmcore, "Emission")
+    assert wdg.isDirty()
+
+
+def test_changes_elsewhere_are_not_hardware_edits(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus
+) -> None:
+    wdg.show()
+    wdg.hide()
+    global_mmcore.setProperty("Core", "Focus", "Z1")
+    global_mmcore.defineConfig("New", "Preset", "Camera", "Binning", "2")
+    wdg.show()
+    wdg._on_remove_requested(_add(wdg, "DShutter", "Added"))
+    assert not wdg.isDirty()
+
+
+def test_unsaved_edits_are_still_there_when_shown_again(
+    wdg: HardwareConfigWidget,
+) -> None:
+    wdg.show()
+    wdg._on_role_changed("Focus", "Z1")
+    wdg.hide()
+    wdg.show()
+    assert wdg.isDirty()
+    wdg._on_role_changed("Focus", "Z")
+    assert not wdg.isDirty()
+
+
+def test_editing_a_device_that_is_not_added_is_no_edit(
+    wdg: HardwareConfigWidget,
+) -> None:
+    pending = _begin_add_dcam(wdg)
+    prop = pending.get_property("MaximumExposureMs")
+    wdg._setup.propertyChanged.emit(prop, "5000")
+    _button(wdg._setup, "Cancel").click()
+    assert not wdg.isDirty()
+
+
+def test_vacant_role_can_be_given_to_the_only_candidate(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path
+) -> None:
+    wdg.loadFile(str(broken))
+    _add(wdg, "DCam", "Cam2")
+    assert not global_mmcore.getCameraDevice()
+    combo = wdg._roles._combos["Camera"]
+    assert combo.isEnabled()
+    assert combo.currentText() == ""
+    combo.setCurrentText("Cam2")
+    assert global_mmcore.getCameraDevice() == "Cam2"
+
+
+@pytest.mark.parametrize("prop_type", [PropertyType.Integer, PropertyType.Float])
+def test_numbers_are_set_once_typed(qtbot: QtBot, prop_type: PropertyType) -> None:
+    prop = Property(
+        "Dev",
+        "Prop",
+        "1",
+        has_limits=True,
+        upper_limit=1000,
+        property_type=prop_type,
+    )
+    values: list[float] = []
+    spin = _editor_for(prop, lambda value: values.append(float(value)))
+    qtbot.addWidget(spin)
+    spin.selectAll()
+    qtbot.keyClicks(spin, "500")
+    assert not values
+    qtbot.keyClick(spin, Qt.Key.Key_Return)
+    assert values == [500]
+
+
+def test_text_is_set_if_changed(qtbot: QtBot) -> None:
+    prop = Property("Dev", "Prop", "a")
+    values: list[str] = []
+    line = _editor_for(prop, values.append)
+    qtbot.addWidget(line)
+    qtbot.keyClick(line, Qt.Key.Key_Return)
+    assert not values
+    qtbot.keyClicks(line, "b")
+    qtbot.keyClick(line, Qt.Key.Key_Return)
+    assert values == ["ab"]
+
+
+def _type_max_exposure(wdg: HardwareConfigWidget, qtbot: QtBot, text: str) -> None:
+    """Type in an editor, which keeps the focus."""
+    _select_installed(wdg, "Camera")
+    _delete_old_widgets()
+    wdg.show()
+    wdg.activateWindow()
+    edit = next(
+        e for e in wdg._setup.findChildren(QLineEdit) if e.text().startswith("10000")
+    )
+    edit.setFocus()
+    qtbot.waitUntil(edit.hasFocus)
+    edit.selectAll()
+    qtbot.keyClicks(edit, text)
+    assert not wdg.isDirty()
+
+
+def test_what_is_typed_is_saved(
+    wdg: HardwareConfigWidget, qtbot: QtBot, tmp_path: Path
+) -> None:
+    _type_max_exposure(wdg, qtbot, "5000")
+    cfg = tmp_path / "typed.cfg"
+    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(cfg), "")):
+        assert wdg.saveConfig()
+    assert "Property,Camera,MaximumExposureMs,5000" in cfg.read_text()
+    assert not wdg.isDirty()
+
+
+@pytest.mark.parametrize("action", ["close", "newConfig", "loadConfig"])
+def test_what_is_typed_is_an_unsaved_edit(
+    wdg: HardwareConfigWidget, qtbot: QtBot, question: Mock, action: str
+) -> None:
+    _type_max_exposure(wdg, qtbot, "5000")
+    question.return_value = QMessageBox.StandardButton.Cancel
+    getattr(wdg, action)()
+    question.assert_called_once()
+    assert wdg.isDirty()
+    question.return_value = QMessageBox.StandardButton.Discard
+
+
+def test_what_is_typed_is_set_before_finishing(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    _begin_add_dcam(wdg)
+    _delete_old_widgets()
+    wdg.show()
+    wdg.activateWindow()
+    edit = next(
+        e for e in wdg._setup.findChildren(QLineEdit) if e.text().startswith("10000")
+    )
+    edit.setFocus()
+    qtbot.waitUntil(edit.hasFocus)
+    edit.selectAll()
+    qtbot.keyClicks(edit, "5000")
+    qtbot.mouseClick(_button(wdg._setup, "Finish"), Qt.MouseButton.LeftButton)
+    assert float(global_mmcore.getProperty("DCam", "MaximumExposureMs")) == 5000
 
 
 def test_unsaved_changes_label(wdg: HardwareConfigWidget, tmp_path: Path) -> None:

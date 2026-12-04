@@ -20,6 +20,50 @@ if TYPE_CHECKING:
 ROLES = frozenset(role for role, *_ in CORE_ROLES)
 
 
+# of a pixel size, with the MMCore functions that the model doesn't call
+_PIXEL_SIZE_FIELDS = {
+    "angle_dxdz": "PixelSizedxdz",
+    "angle_dydz": "PixelSizedydz",
+    "optimalz_um": "PixelSizeOptimalZUm",
+}
+
+
+def read_pixel_sizes(core: CMMCorePlus) -> PixelSizeGroup:
+    """Return the pixel sizes of the core."""
+    group = PixelSizeGroup.create_from_core(core)
+    for preset in group.presets.values():
+        for field, name in _PIXEL_SIZE_FIELDS.items():
+            if getter := getattr(core, f"get{name}", None):  # not in old versions
+                setattr(preset, field, getter(preset.name))
+    return group
+
+
+def _define_pixel_sizes(core: CMMCorePlus, group: PixelSizeGroup) -> None:
+    """Define the pixel sizes of `group` in the core."""
+    group.apply_to_core(core, then_update=False)
+    for preset in group.presets.values():
+        for field, name in _PIXEL_SIZE_FIELDS.items():
+            if setter := getattr(core, f"set{name}", None):
+                setter(preset.name, getattr(preset, field))
+
+
+def preset_settings(
+    core: CMMCorePlus,
+) -> dict[tuple[str | None, str], set[tuple[str, str, str]]]:
+    """Return the settings of each preset, by group (None for pixel sizes) and name.
+
+    They are not in order, which MMCore changes when a state label is redefined.
+    """
+    settings: dict[tuple[str | None, str], set[tuple[str, str, str]]] = {
+        (group, preset): set(core.getConfigData(group, preset))
+        for group in core.getAvailableConfigGroups()
+        for preset in core.getAvailableConfigs(group)
+    }
+    for preset in core.getAvailablePixelSizeConfigs():
+        settings[None, preset] = set(core.getPixelSizeConfigData(preset))
+    return settings
+
+
 def relabel_presets(core: CMMCorePlus, relabel: Callable[[str], str | None]) -> None:
     """Replace the device labels in the core's config groups and pixel sizes.
 
@@ -86,7 +130,7 @@ def _relabel_pixel_sizes(
     core: CMMCorePlus, relabel: Callable[[str], str | None]
 ) -> None:
     changed = []
-    for preset in PixelSizeGroup.create_from_core(core).presets.values():
+    for preset in read_pixel_sizes(core).presets.values():
         if (settings := _relabelled(preset.settings, relabel)) != preset.settings:
             preset.settings = settings
             changed.append(preset)
@@ -96,7 +140,7 @@ def _relabel_pixel_sizes(
         for preset in changed:
             core.deletePixelSizeConfig(preset.name)
         kept = {preset.name: preset for preset in changed if preset.settings}
-        PixelSizeGroup(presets=kept).apply_to_core(core, then_update=False)
+        _define_pixel_sizes(core, PixelSizeGroup(presets=kept))
     core.events.pixelSizeChanged.emit(core.getPixelSizeUm())
 
 

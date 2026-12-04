@@ -111,7 +111,8 @@ class PeripheralsDialog(QDialog):
             item = self._table.item(row, 0)
             if item and item.checkState() == Qt.CheckState.Checked:
                 child = cast("AvailableDevice", item.data(Qt.ItemDataRole.UserRole))
-                yield child.replace(name=item.text(), parent_label=self._hub.name)
+                label = item.text().strip()
+                yield child.replace(name=label, parent_label=self._hub.name)
 
     def has_peripherals(self) -> bool:
         """Whether the hub offered anything at all."""

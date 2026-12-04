@@ -339,6 +339,7 @@ class CoreRolesPane(QGroupBox):
         rows: list[tuple[str, QComboBox]] = []
         for role, title, _ in CORE_ROLES:
             combo = QComboBox()
+            combo.setPlaceholderText("(none)")
             combo.currentIndexChanged.connect(
                 lambda _, r=role, c=combo: self.roleChanged.emit(r, c.currentData())
             )
@@ -373,7 +374,9 @@ class CoreRolesPane(QGroupBox):
                     combo.clear()
                     for text, data in items:
                         combo.addItem(text, data)
-                combo.setCurrentIndex(max(combo.findData(current.get(role, "")), 0))
+                # none of them, shown as the placeholder, if nothing fills the role
+                index = combo.findData(current.get(role, ""))
+                combo.setCurrentIndex(index if labels else 0)
             combo.setEnabled(bool(labels))
         auto_shutter = current.get(self.AUTO_SHUTTER, "1")
         with signals_blocked(self._auto_shutter):

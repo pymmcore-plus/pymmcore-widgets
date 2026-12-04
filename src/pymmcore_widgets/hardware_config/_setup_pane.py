@@ -62,6 +62,7 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
         spin.setRange(int(prop.lower_limit), int(prop.upper_limit))
         with suppress(TypeError, ValueError):
             spin.setValue(int(float(prop.value)))
+        spin.setKeyboardTracking(False)  # each change may reload the device
         spin.valueChanged.connect(lambda v: on_change(str(v)))
         return spin
 
@@ -71,11 +72,17 @@ def _editor_for(prop: Property, on_change: Callable[[str], None]) -> QWidget:
         dspin.setDecimals(3)
         with suppress(TypeError, ValueError):
             dspin.setValue(float(prop.value))
+        dspin.setKeyboardTracking(False)
         dspin.valueChanged.connect(lambda v: on_change(str(v)))
         return dspin
 
     line = QLineEdit(str(prop.value))
-    line.editingFinished.connect(lambda: on_change(line.text()))
+
+    def _on_edited() -> None:
+        if line.text() != str(prop.value):  # not just Enter, or losing the focus
+            on_change(line.text())
+
+    line.editingFinished.connect(_on_edited)
     return line
 
 
@@ -173,6 +180,8 @@ class DeviceSetupPane(QGroupBox):
         cancel.clicked.connect(self.addCancelled.emit)
         confirm = QPushButton("Finish")
         confirm.setProperty("variant", "primary")
+        # take the focus, on macOS too, from an editor with something typed in it
+        confirm.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         confirm.clicked.connect(self.addConfirmed.emit)
         row.addStretch()
         row.addWidget(cancel)
@@ -271,6 +280,7 @@ class DeviceSetupPane(QGroupBox):
         self._add_btn = QPushButton(text)
         self._add_btn_icon = icon
         self._add_btn.setProperty("variant", "primary")
+        self._add_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # as "Finish"
         self._add_btn.clicked.connect(callback)
         self._body_layout.addWidget(self._add_btn)
         self._update_icon()
