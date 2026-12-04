@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -133,7 +134,8 @@ class HardwareConfigWidget(QWidget):
         self._set_model(Microscope())
         # device loaded into core but not yet initialized/committed to the model
         self._pending: Device | None = None
-        # serial device backing the "Port" of the pending one
+        # serial device backing the "Port" of the pending one, with the settings to
+        # give it: not the one of the model, if it's installed
         self._pending_port: Device | None = None
         self._selected_available: AvailableDevice | None = None
         # not Microscope.is_dirty(), which is True even right after mark_clean()
@@ -486,6 +488,8 @@ class HardwareConfigWidget(QWidget):
 
     def _on_system_config_loaded(self) -> None:
         if not (self._loading or self._is_partly_loaded()):
+            # gone, and their labels may now be those of other devices
+            self._pending = self._pending_port = None
             self._reload("Loading configuration…")
 
     def _is_partly_loaded(self) -> bool:
@@ -760,8 +764,8 @@ class HardwareConfigWidget(QWidget):
 
         if name and library:
             # another device may already be using it
-            if (port := self._device(name)) is None:
-                port = _serial_device(name, library)
+            installed = self._device(name)
+            port = installed.replace() if installed else _serial_device(name, library)
             try:
                 if name not in self._core.getLoadedDevices():
                     port.load(self._core)
@@ -797,14 +801,30 @@ class HardwareConfigWidget(QWidget):
                 port.unload(self._core)
 
     def _add_pending_port(self, port: Device) -> None:
-        """Configure the `port` of the pending device and add it, if it's new."""
-        for prop in port.properties:
-            if not prop.is_read_only:
-                prop.apply_to_core(self._core, then_update=False)
-        if self._device(port.name) is None:
-            self._core.initializeDevice(port.name)
-            port.initialized = True
-            self._model.devices.append(port)
+        """Initialize the `port` of the pending device and add it, if it's new."""
+        core = self._core
+        properties = [replace(prop) for prop in port.properties]
+        if (installed := self._device(port.name)) is None:
+            dev = port.replace(properties=properties)
+        elif installed not in self._failed and all(
+            core.getProperty(prop.device_name, prop.name) == prop.value
+            for prop in properties
+            if not prop.is_read_only
+        ):
+            return  # don't reopen a port that other devices may be using
+        else:
+            dev = installed
+            dev.properties = properties
+        # its settings only take effect on a fresh initialization
+        if dev.name in core.getLoadedDevices():
+            dev.unload(core)
+        if not self._load_device(dev):
+            error = self._failed[dev]
+            if installed is None:
+                del self._failed[dev]
+            raise RuntimeError(error)
+        if installed is None:
+            self._model.devices.append(dev)
 
     def _finish_add(self) -> None:
         """Initialize the pending device and commit it to the model."""
@@ -815,9 +835,11 @@ class HardwareConfigWidget(QWidget):
             try:
                 self._add_pending_port(port)
             except Exception as e:
+                self._refresh_installed()
+                self._update_dirty()
                 self._warn(f"Failed to initialize port {port.name!r}:\n\n{e}")
                 return
-            self._pending_port = None
+            self._refresh_installed()
             self._update_dirty()
 
         try:
@@ -829,7 +851,7 @@ class HardwareConfigWidget(QWidget):
             return
 
         self._model.devices.append(dev)
-        self._pending = None
+        self._pending = self._pending_port = None
         # before offering the peripherals, which a new hub makes available
         self._refresh_devices()
         self._sync_roles()

@@ -41,6 +41,7 @@ from .conftest import TEST_CONFIG
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextlib import AbstractContextManager
 
     from pytestqt.qtbot import QtBot
 
@@ -842,6 +843,132 @@ def test_failed_ports(with_port: HardwareConfigWidget, warning: Mock) -> None:
         wdg._finish_add()
     assert "Failed to initialize port" in warning.call_args.args[2]
     assert wdg._pending is not None
+
+
+def _begin_add_on_port(wdg: HardwareConfigWidget, label: str) -> Property:
+    """Start adding a device on a port, and return the setting of the port.
+
+    A camera plays the port, as it has a setting that needs a fresh initialization.
+    """
+    _select_available(wdg, "DShutter")
+    with patch.object(wdg, "_finish_add"):  # it has nothing to set up
+        wdg._begin_add(label)
+    assert wdg._pending is not None
+    port = _PortProperty(label, "Port", "", is_pre_init=True)
+    wdg._pending.properties.append(port)
+    wdg._show_pending(wdg._pending)
+    wdg._on_port_selected(port, "DCam", "DemoCamera")
+    assert wdg._pending_port is not None
+    return wdg._pending_port.get_property("MaximumExposureMs")
+
+
+def _port_setting(core: CMMCorePlus) -> float:
+    return float(core.getProperty("DCam", "MaximumExposureMs"))
+
+
+def _fail(core: CMMCorePlus, label: str) -> AbstractContextManager:
+    """Fail the initialization of a device, which MMCore then refuses to redo."""
+    initialize = core.initializeDevice
+
+    def initialize_and_fail(name: str) -> None:
+        initialize(name)
+        if name == label:
+            raise RuntimeError("no")
+
+    return patch.object(core, "initializeDevice", initialize_and_fail)
+
+
+@pytest.mark.parametrize("failed", ["DCam", "Dev"])
+def test_port_settings_can_be_corrected(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock, failed: str
+) -> None:
+    setting = _begin_add_on_port(wdg, "Dev")
+    with _fail(global_mmcore, failed):
+        wdg._finish_add()
+    warning.assert_called_once()
+    assert wdg._pending is not None
+    assert not wdg._failed
+    assert ("DCam" in _installed_labels(wdg)) is (failed == "Dev")
+
+    wdg._setup.propertyChanged.emit(setting, "5000")
+    wdg._finish_add()
+    warning.assert_called_once()
+    assert wdg._pending is None
+    assert wdg._pending_port is None
+    assert {"DCam", "Dev"} <= set(_installed_labels(wdg))
+    assert _installed_labels(wdg).count("DCam") == 1
+    assert _port_setting(global_mmcore) == 5000
+    saved = wdg.model.get_device("DCam").get_property("MaximumExposureMs")
+    assert float(saved.value) == 5000
+
+
+@pytest.mark.parametrize("change", [True, False])
+def test_shared_port_is_reopened_only_to_change_its_settings(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock, change: bool
+) -> None:
+    core = global_mmcore
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+
+    setting = _begin_add_on_port(wdg, "Dev2")
+    if change:
+        wdg._setup.propertyChanged.emit(setting, "5000")
+    initialize = core.initializeDevice
+    with patch.object(core, "initializeDevice", wraps=initialize) as mock:
+        wdg._finish_add()
+    initialized = [call.args[0] for call in mock.call_args_list]
+    assert initialized == (["DCam", "Dev2"] if change else ["Dev2"])
+    assert _port_setting(core) == (5000 if change else 10000)
+    assert _installed_labels(wdg).count("DCam") == 1
+    warning.assert_not_called()
+
+
+def test_shared_port_that_fails_is_listed_as_failed(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, warning: Mock
+) -> None:
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+    setting = _begin_add_on_port(wdg, "Dev2")
+    wdg._setup.propertyChanged.emit(setting, "5000")
+    with _fail(global_mmcore, "DCam"):
+        wdg._finish_add()
+    warning.assert_called_once()
+    assert [dev.name for dev in wdg._failed] == ["DCam"]
+    wdg._finish_add()
+    assert not wdg._failed
+    assert "Dev2" in _installed_labels(wdg)
+    assert _port_setting(global_mmcore) == 5000
+
+
+def test_cancelling_does_not_change_a_shared_port(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
+) -> None:
+    _begin_add_on_port(wdg, "Dev")
+    wdg._finish_add()
+    assert wdg.saveTo(str(tmp_path / "saved.cfg"))
+
+    setting = _begin_add_on_port(wdg, "Dev2")
+    wdg._setup.propertyChanged.emit(setting, "5000")
+    wdg._cancel_add()
+    assert not wdg.isDirty()
+    saved = wdg.model.get_device("DCam").get_property("MaximumExposureMs")
+    assert float(saved.value) == 10000
+    assert _port_setting(global_mmcore) == 10000
+    assert "DCam" in global_mmcore.getLoadedDevices()
+
+
+def test_loading_elsewhere_while_adding(
+    wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    wdg._on_remove_requested(wdg.model.get_device("Camera"))
+    _select_available(wdg, "DCam")
+    wdg._begin_add("Camera")
+    assert wdg._pending is not None
+    global_mmcore.loadSystemConfiguration(TEST_CONFIG)
+    qtbot.waitUntil(lambda: wdg._pending is None)
+    assert "Camera" in global_mmcore.getLoadedDevices()
+    assert "Camera" in _installed_labels(wdg)
+    assert wdg._setup.title() == "Device Setup"
 
 
 @pytest.fixture
