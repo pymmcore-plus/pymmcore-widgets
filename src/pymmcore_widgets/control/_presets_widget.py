@@ -56,7 +56,6 @@ class PresetsWidget(QWidget):
         self._combo = QComboBox()
         self._combo.currentTextChanged.connect(self._update_tooltip)
         self._combo.addItems(self._presets)
-        self._combo.setCurrentText(self._mmc.getCurrentConfig(self._group))
 
         self._update_if_props_not_match_preset()
 
@@ -107,12 +106,15 @@ class PresetsWidget(QWidget):
         if not self._mmc.getAvailableConfigs(self._group):
             return
 
+        loaded_devices = set(self._mmc.getLoadedDevices())
         with signals_blocked(self._combo):
             for preset in self._presets:
                 _set_combo = True
                 for dev, prop, value in self._mmc.getConfigData(self._group, preset):
-                    cache_value = self._mmc.getPropertyFromCache(dev, prop)
-                    if cache_value != value:
+                    if (
+                        dev not in loaded_devices
+                        or self._mmc.getPropertyFromCache(dev, prop) != value
+                    ):
                         _set_combo = False
                         break
                 if _set_combo:
@@ -176,19 +178,10 @@ class PresetsWidget(QWidget):
         self._combo.addItems(self._presets)
         self._combo.setEnabled(True)
 
-        # check if current state matches any preset
-        current_config = self._mmc.getCurrentConfig(self._group)
-        if current_config in self._presets:
-            self._combo.setCurrentText(current_config)
+        if self._presets:
+            self._update_if_props_not_match_preset()
         else:
-            # add NO_MATCH if not already there
-            current_items = [
-                self._combo.itemText(i) for i in range(self._combo.count())
-            ]
-            if NO_MATCH not in current_items:
-                self._combo.addItem(NO_MATCH)
-
-        self._update_if_props_not_match_preset()
+            self._combo.addItem(NO_MATCH)
 
     def value(self) -> str:
         """Get current value."""
