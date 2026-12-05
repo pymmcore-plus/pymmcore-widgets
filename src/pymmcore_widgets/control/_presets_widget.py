@@ -122,6 +122,7 @@ class PresetsWidget(QWidget):
                     if (no_match_index := self._combo.findText(NO_MATCH)) >= 0:
                         self._combo.removeItem(no_match_index)
                     self._combo.setCurrentText(preset)
+                    self._update_tooltip(preset)
                     return
 
             # if None of the presets match the current system state
@@ -132,6 +133,7 @@ class PresetsWidget(QWidget):
             if NO_MATCH not in current_items:
                 self._combo.addItem(NO_MATCH)
             self._combo.setCurrentText(NO_MATCH)
+            self._update_tooltip(NO_MATCH)
 
     @Slot(str, str)
     def _on_cfg_set(self, group: str, preset: str) -> None:
@@ -181,7 +183,9 @@ class PresetsWidget(QWidget):
         if self._presets:
             self._update_if_props_not_match_preset()
         else:
+            self.dev_prop = []
             self._combo.addItem(NO_MATCH)
+            self._update_tooltip(NO_MATCH)
 
     def value(self) -> str:
         """Get current value."""
