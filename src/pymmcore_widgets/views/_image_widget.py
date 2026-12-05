@@ -37,7 +37,8 @@ class ImagePreview(QWidget):
         running. By default, True.
     channel_index : int | None
         Zero-based camera channel to display when an image is snapped.
-        None uses the core's default channel.
+        By default, None uses the core's default channel. Live streaming and
+        MDA keep their existing frame selection.
     """
 
     def __init__(
