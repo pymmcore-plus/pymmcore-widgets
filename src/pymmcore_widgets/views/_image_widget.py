@@ -35,6 +35,9 @@ class ImagePreview(QWidget):
     use_with_mda: bool
         If False, the widget will not update when a Multi-Dimensional Acquisition is
         running. By default, True.
+    channel_index : int | None
+        Zero-based camera channel to display when an image is snapped.
+        None uses the core's default channel.
     """
 
     def __init__(
@@ -43,6 +46,7 @@ class ImagePreview(QWidget):
         *,
         mmcore: CMMCorePlus | None = None,
         use_with_mda: bool = True,
+        channel_index: int | None = None,
     ):
         try:
             from vispy import scene
@@ -55,6 +59,7 @@ class ImagePreview(QWidget):
         super().__init__(parent=parent)
         self._mmc = mmcore or CMMCorePlus.instance()
         self._use_with_mda = use_with_mda
+        self._channel_index = channel_index
         self._imcls = scene.visuals.Image
         self._clims: tuple[float, float] | Literal["auto"] = "auto"
         self._cmap: str = "grays"
@@ -134,7 +139,11 @@ class ImagePreview(QWidget):
         """
         if self._mmc.mda.is_running():
             return
-        self._update_image(self._mmc.getImage())
+        if self._channel_index is None:
+            image = self._mmc.getImage()
+        else:
+            image = self._mmc.getImage(self._channel_index)
+        self._update_image(image)
 
     @Slot(object, object, object)
     def _on_frame_ready(
