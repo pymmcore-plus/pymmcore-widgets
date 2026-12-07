@@ -329,6 +329,32 @@ def test_accept_saves_and_reloads(
     assert global_mmcore.systemConfigurationFile() == str(out)
 
 
+def test_accept_warns_when_reload_fails(
+    global_mmcore: CMMCorePlus, qtbot: QtBot, tmp_path: Path
+) -> None:
+    """A saved file that can't be loaded is reported, not only logged."""
+    wiz = ConfigWizard(str(TEST_CONFIG), global_mmcore)
+    qtbot.addWidget(wiz)
+    wiz.show()
+    for _ in range(5):
+        wiz.next()
+
+    out = tmp_path / "out.cfg"
+    wiz.setField(DEST_CONFIG, str(out))
+    error = RuntimeError("Device 'Camera' failed")
+    with (
+        patch.object(global_mmcore, "loadSystemConfiguration", side_effect=error),
+        patch.object(QMessageBox, "warning") as warning,
+    ):
+        wiz.accept()
+
+    assert out.exists()
+    text = warning.call_args.args[2]
+    assert str(out) in text
+    assert str(error) in text
+    assert wiz.result() == ConfigWizard.DialogCode.Accepted
+
+
 @pytest.mark.parametrize("loaded", [True, False])
 def test_accept_saves_new_port_settings(
     global_mmcore: CMMCorePlus, qtbot: QtBot, tmp_path: Path, loaded: bool
@@ -533,3 +559,26 @@ def test_validate_page_syncs_parent_labels(
 
     # Should have been restored from core
     assert camera_dev.parent_label == "DHub"
+
+
+def test_failed_device_blocks_next(global_mmcore: CMMCorePlus, qtbot: QtBot) -> None:
+    """Like Micro-Manager, a failed device keeps the user on the devices page."""
+    wiz = ConfigWizard(str(TEST_CONFIG), global_mmcore)
+    qtbot.addWidget(wiz)
+    wiz.show()
+    wiz.next()  # DevicesPage init
+    # A device whose library doesn't exist fails to load.
+    wiz._model.devices.append(Device(name="Bad", library="NoSuchLib", adapter_name="X"))
+    wiz.page(1).initializePage()
+    assert not wiz._model.get_device("Bad").initialized
+
+    with patch.object(QMessageBox, "warning") as warning:
+        wiz.next()
+    assert wiz.currentId() == 1
+    assert "'Bad'" in warning.call_args.args[2]
+
+    wiz._model.devices.pop()
+    with patch.object(QMessageBox, "warning") as warning:
+        wiz.next()
+    warning.assert_not_called()
+    assert wiz.currentId() == 2

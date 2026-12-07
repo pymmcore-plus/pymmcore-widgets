@@ -570,9 +570,22 @@ class DevicesPage(ConfigWizardPage):
     def validatePage(self) -> bool:
         """Validate the page when the user clicks Next.
 
-        Refreshes parent hub references from core for devices that may have had
-        their parent set during hub initialization but not in the config file.
+        Refuses while a device has failed (the saved file could not be loaded). Then
+        refreshes parent hub references from core for devices that may have had their
+        parent set during hub initialization but not in the config file.
         """
+        if failed := [d.name for d in self._model.devices if not d.initialized]:
+            QMessageBox.warning(
+                self,
+                "Device failed",
+                f"Unable to continue: {', '.join(map(repr, failed))} failed to "
+                "initialize.\n\nTo proceed, either remove the failed device(s) from "
+                "the list, or edit their settings until the status reads OK.\n"
+                "To avoid making any changes, close the wizard without saving the "
+                "configuration.",
+            )
+            return False
+
         for dev in self._model.devices:
             if dev.name not in self._core.getLoadedDevices():
                 continue

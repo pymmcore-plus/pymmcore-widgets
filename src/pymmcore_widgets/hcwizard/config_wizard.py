@@ -138,8 +138,14 @@ class ConfigWizard(QWizard):
             logger.exception("Failed to unload devices after save")
         try:
             self._core.loadSystemConfiguration(str(dest_path))
-        except Exception:  # pragma: no cover
+        except Exception as e:
             logger.exception("Failed to reload saved configuration")
+            QMessageBox.warning(
+                self,
+                "Failed to load hardware configuration",
+                f"The configuration was saved to {dest_path}, but it could not be "
+                f"loaded:\n\n{e}",
+            )
 
         super().accept()
 
