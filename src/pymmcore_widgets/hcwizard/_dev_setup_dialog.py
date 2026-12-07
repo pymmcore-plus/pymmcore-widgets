@@ -87,7 +87,7 @@ import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from pymmcore_plus import CMMCorePlus, Keyword
+from pymmcore_plus import CMMCorePlus, DeviceInitializationState, Keyword
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QDialog,
@@ -333,10 +333,20 @@ class DeviceSetupDialog(QDialog):
         if port_dev_label not in self._core.getLoadedDevices():
             return
 
+        initialized = (
+            hasattr(self._core, "getDeviceInitializationState")
+            and self._core.getDeviceInitializationState(port_dev_label)
+            == DeviceInitializationState.InitializedSuccessfully
+        )
         for prop_name, prop_value in self.com_table.iterRows():
-            self._core.setProperty(port_dev_label, prop_name, prop_value)
+            if (
+                not initialized
+                or self._core.getProperty(port_dev_label, prop_name) != prop_value
+            ):
+                self._core.setProperty(port_dev_label, prop_name, prop_value)
 
-        self._core.initializeDevice(port_dev_label)
+        if not initialized:
+            self._core.initializeDevice(port_dev_label)
 
     def _show_help(self) -> None:  # pragma: no cover
         from webbrowser import open
