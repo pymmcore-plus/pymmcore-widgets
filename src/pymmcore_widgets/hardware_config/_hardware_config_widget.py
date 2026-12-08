@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import warnings
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -49,10 +48,6 @@ if TYPE_CHECKING:
     from qtpy.QtGui import QCloseEvent, QHideEvent, QResizeEvent, QShowEvent
 
 CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
-# of pymmcore-plus <= 0.19, for the pixel size lines its model doesn't read
-_PIXEL_SIZE_WARNING = (
-    "Command 'PixelSize(Angle_dxdz|Angle_dydz|OptimalZ_Um)' not implemented"
-)
 
 logger = logging.getLogger(__name__)
 
@@ -586,10 +581,7 @@ class HardwareConfigWidget(QWidget):
         if hasattr(core, "isPyDevice") and "#py " in Path(path).read_text():
             raise NotImplementedError("the model doesn't read Python devices")
         model = Microscope(config_file=path)
-        with warnings.catch_warnings():
-            # TODO: remove with pymmcore-plus > 0.19, which reads these lines
-            warnings.filterwarnings("ignore", _PIXEL_SIZE_WARNING, RuntimeWarning)
-            model.load_config(path)
+        model.load_config(path)
 
         # the file has no types, and neither have the peripherals of a loaded hub
         types = {
@@ -670,8 +662,7 @@ class HardwareConfigWidget(QWidget):
                 [(p.name, p.value) for p in dev.properties if p.is_pre_init],
                 dev.delay_ms,
                 dev.focus_direction,
-                # of a stage, pymmcore-plus has something else there
-                dev.labels if dev.device_type is DeviceType.State else (),
+                dev.labels,
             )
             # by label: a device removed and added again goes to the end
             for dev in sorted(self._model.devices, key=lambda d: d.name)

@@ -56,11 +56,6 @@ if TYPE_CHECKING:
     from pytestqt.qtbot import QtBot
 
 
-def _needs(pr: str) -> pytest.MarkDecorator:
-    """Mark a test that needs a pymmcore-plus fix that may not be released yet."""
-    return pytest.mark.xfail(strict=False, reason=f"needs pymmcore-plus {pr}")
-
-
 @pytest.fixture
 def wdg(global_mmcore: CMMCorePlus, qtbot: QtBot) -> HardwareConfigWidget:
     widget = HardwareConfigWidget(mmcore=global_mmcore)
@@ -823,7 +818,6 @@ def test_added_hub_offers_its_peripherals(wdg: HardwareConfigWidget) -> None:
     exec_.assert_called_once()
 
 
-@_needs("PLUS-4 (peripherals are linked by hub label)")
 def test_hub_with_any_label_has_peripherals(wdg: HardwareConfigWidget) -> None:
     wdg._on_remove_requested(wdg.model.get_device("DHub"))
     with patch.object(PeripheralsDialog, "exec", return_value=0) as exec_:
@@ -1346,7 +1340,6 @@ def test_renaming_updates_the_presets(
     assert "Objective,State" not in cfg.read_text()
 
 
-@_needs("PLUS-26 (the model reads and saves dxdz, dydz and optimal Z)")
 def test_pixel_sizes_keep_all_their_values(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
 ) -> None:
@@ -1700,7 +1693,6 @@ def _saved_lines(wdg: HardwareConfigWidget, cfg: Path) -> set[str]:
     return {line for line in cfg.read_text().splitlines() if line}
 
 
-@_needs("PLUS-26 (the model reads and saves dxdz, dydz and optimal Z)")
 def test_load_what_can_be_keeps_all_pixel_size_values(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path
 ) -> None:
@@ -2201,7 +2193,6 @@ def test_dismissed_save(wdg: HardwareConfigWidget) -> None:
         assert not wdg.saveConfig()
 
 
-@_needs("PLUS-2 (the model saves every role)")
 def test_default_devices_are_saved(
     wdg: HardwareConfigWidget, qtbot: QtBot, tmp_path: Path
 ) -> None:
@@ -2225,7 +2216,6 @@ def test_default_devices_are_saved(
     core.unloadAllDevices()
 
 
-@_needs("PLUS-3 (the model saves an assigned port once)")
 def test_port_is_saved_once(wdg: HardwareConfigWidget, tmp_path: Path) -> None:
     _add(wdg, PORT.adapter_name, PORT.name)
     camera = wdg.model.get_device("Camera")
