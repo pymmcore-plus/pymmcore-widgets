@@ -1346,6 +1346,7 @@ def test_renaming_updates_the_presets(
     assert "Objective,State" not in cfg.read_text()
 
 
+@_needs("PLUS-26 (the model reads and saves dxdz, dydz and optimal Z)")
 def test_pixel_sizes_keep_all_their_values(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, tmp_path: Path
 ) -> None:
@@ -1362,7 +1363,10 @@ def test_pixel_sizes_keep_all_their_values(
 
     cfg = tmp_path / "pixels.cfg"
     assert wdg.saveTo(str(cfg))
-    assert _reload(cfg).getPixelSizeOptimalZUm("Res10x") == 2.5
+    reloaded = _reload(cfg)
+    assert reloaded.getPixelSizeOptimalZUm("Res10x") == 2.5
+    assert reloaded.getPixelSizedxdz("Res10x") == 0.3
+    assert reloaded.getPixelSizedydz("Res10x") == 0.4
 
 
 def test_renaming_does_not_take_the_presets_of_another_device(
@@ -1456,7 +1460,10 @@ def test_added_stage_keeps_the_focus_direction_of_its_adapter(
     toward = FocusDirection.TowardSample
     with (
         patch.object(core, "getFocusDirection", return_value=int(toward)),
-        patch.object(core, "setFocusDirection") as set_direction,
+        # the model reads it back from the core
+        patch.object(
+            core, "setFocusDirection", wraps=core.setFocusDirection
+        ) as set_direction,
         patch.object(PeripheralsDialog, "exec", choose),
     ):
         if peripheral:
@@ -1693,6 +1700,7 @@ def _saved_lines(wdg: HardwareConfigWidget, cfg: Path) -> set[str]:
     return {line for line in cfg.read_text().splitlines() if line}
 
 
+@_needs("PLUS-26 (the model reads and saves dxdz, dydz and optimal Z)")
 def test_load_what_can_be_keeps_all_pixel_size_values(
     wdg: HardwareConfigWidget, global_mmcore: CMMCorePlus, broken: Path
 ) -> None:

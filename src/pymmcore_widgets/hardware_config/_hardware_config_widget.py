@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pymmcore_plus import CFGGroup, CMMCorePlus, DeviceType, FocusDirection, Keyword
-from pymmcore_plus.model import Device, Microscope
+from pymmcore_plus.model import Device, Microscope, PixelSizeGroup
 from qtpy.QtCore import QEvent, Qt, Signal
 from qtpy.QtWidgets import (
     QApplication,
@@ -39,14 +39,7 @@ from ._panes import (
     unique_label,
 )
 from ._peripherals import PeripheralsDialog, PeripheralSetupDialog
-from ._presets import (
-    PIXEL_SIZE_WARNING,
-    define_pixel_sizes,
-    preset_settings,
-    read_pixel_size_lines,
-    read_pixel_sizes,
-    relabel_presets,
-)
+from ._presets import preset_settings, relabel_presets
 from ._setup_pane import DeviceSetupPane
 
 if TYPE_CHECKING:
@@ -56,6 +49,10 @@ if TYPE_CHECKING:
     from qtpy.QtGui import QCloseEvent, QHideEvent, QResizeEvent, QShowEvent
 
 CFG_FILTER = "Micro-Manager config (*.cfg);;All files (*)"
+# of pymmcore-plus <= 0.19, for the pixel size lines its model doesn't read
+_PIXEL_SIZE_WARNING = (
+    "Command 'PixelSize(Angle_dxdz|Angle_dydz|OptimalZ_Um)' not implemented"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -353,7 +350,7 @@ class HardwareConfigWidget(QWidget):
         with _carry_on("read config groups from the core"):
             self._model.update_config_groups_from_core(self._core)
         with _carry_on("read pixel sizes from the core"):
-            self._model.pixel_size_group = read_pixel_sizes(self._core)
+            self._model.pixel_size_group = PixelSizeGroup.create_from_core(self._core)
         with _carry_on("read the Core device"):
             self._model.core_device.update_from_core(self._core)
         for prop in self._model.core_device.properties:
@@ -590,10 +587,9 @@ class HardwareConfigWidget(QWidget):
             raise NotImplementedError("the model doesn't read Python devices")
         model = Microscope(config_file=path)
         with warnings.catch_warnings():
-            # its lines that are read below
-            warnings.filterwarnings("ignore", PIXEL_SIZE_WARNING, RuntimeWarning)
+            # TODO: remove with pymmcore-plus > 0.19, which reads these lines
+            warnings.filterwarnings("ignore", _PIXEL_SIZE_WARNING, RuntimeWarning)
             model.load_config(path)
-        read_pixel_size_lines(path, model.pixel_size_group)
 
         # the file has no types, and neither have the peripherals of a loaded hub
         types = {
@@ -614,7 +610,7 @@ class HardwareConfigWidget(QWidget):
             with _carry_on(f"define {group.name!r}"):
                 group.apply_to_core(core, then_update=False)
         with _carry_on("define the pixel sizes"):
-            define_pixel_sizes(core, model.pixel_size_group)
+            model.pixel_size_group.apply_to_core(core, then_update=False)
         failed = {d.name: d for d in self._failed}
         for prop in model.core_device.properties:
             if prop.value in failed:

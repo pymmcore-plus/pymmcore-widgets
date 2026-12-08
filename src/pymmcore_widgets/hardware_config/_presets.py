@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pymmcore_plus import Keyword
@@ -20,53 +18,6 @@ if TYPE_CHECKING:
     from pymmcore_plus.model import Setting
 
 ROLES = frozenset(role for role, *_ in CORE_ROLES)
-
-
-# of a pixel size, with the MMCore functions that the model doesn't call
-_PIXEL_SIZE_FIELDS = {
-    "angle_dxdz": "PixelSizedxdz",
-    "angle_dydz": "PixelSizedydz",
-    "optimalz_um": "PixelSizeOptimalZUm",
-}
-
-
-def read_pixel_sizes(core: CMMCorePlus) -> PixelSizeGroup:
-    """Return the pixel sizes of the core."""
-    group = PixelSizeGroup.create_from_core(core)
-    for preset in group.presets.values():
-        for field, name in _PIXEL_SIZE_FIELDS.items():
-            if getter := getattr(core, f"get{name}", None):  # not in old versions
-                setattr(preset, field, getter(preset.name))
-    return group
-
-
-# the lines of a configuration file with them, which the model doesn't read
-_PIXEL_SIZE_COMMANDS = {
-    "PixelSizeAngle_dxdz": "angle_dxdz",
-    "PixelSizeAngle_dydz": "angle_dydz",
-    "PixelSizeOptimalZ_Um": "optimalz_um",
-}
-# of the model, for each of them
-PIXEL_SIZE_WARNING = f"Command '({'|'.join(_PIXEL_SIZE_COMMANDS)})' not implemented"
-
-
-def read_pixel_size_lines(path: str, group: PixelSizeGroup) -> None:
-    """Set what the model doesn't read of the pixel sizes in the file `path`."""
-    for line in Path(path).read_text().splitlines():
-        command, *args = line.strip().split(",")
-        if (field := _PIXEL_SIZE_COMMANDS.get(command)) and len(args) == 2:
-            if (preset := group.presets.get(args[0])) is not None:
-                with suppress(ValueError):
-                    setattr(preset, field, float(args[1]))
-
-
-def define_pixel_sizes(core: CMMCorePlus, group: PixelSizeGroup) -> None:
-    """Define the pixel sizes of `group` in the core."""
-    group.apply_to_core(core, then_update=False)
-    for preset in group.presets.values():
-        for field, name in _PIXEL_SIZE_FIELDS.items():
-            if setter := getattr(core, f"set{name}", None):
-                setter(preset.name, getattr(preset, field))
 
 
 def preset_settings(
@@ -152,7 +103,7 @@ def _relabel_pixel_sizes(
     core: CMMCorePlus, relabel: Callable[[str], str | None]
 ) -> None:
     changed = []
-    for preset in read_pixel_sizes(core).presets.values():
+    for preset in PixelSizeGroup.create_from_core(core).presets.values():
         if (settings := _relabelled(preset.settings, relabel)) != preset.settings:
             preset.settings = settings
             changed.append(preset)
@@ -162,7 +113,7 @@ def _relabel_pixel_sizes(
         for preset in changed:
             core.deletePixelSizeConfig(preset.name)
         kept = {preset.name: preset for preset in changed if preset.settings}
-        define_pixel_sizes(core, PixelSizeGroup(presets=kept))
+        PixelSizeGroup(presets=kept).apply_to_core(core, then_update=False)
     core.events.pixelSizeChanged.emit(core.getPixelSizeUm())
 
 
