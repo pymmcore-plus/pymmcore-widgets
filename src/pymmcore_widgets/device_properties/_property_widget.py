@@ -8,6 +8,7 @@ an appropriate widget based on the property type and constraints.
 from __future__ import annotations
 
 import contextlib
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 from pymmcore_plus import (
@@ -18,6 +19,7 @@ from pymmcore_plus import (
     PropertyType,
 )
 from qtpy.QtCore import QEvent, QObject, Qt, Signal, Slot
+from qtpy.QtGui import QValidator
 from qtpy.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -329,6 +331,40 @@ class StringLineEdit(QLineEdit):
         return self.text()  # type: ignore[no-any-return]
 
 
+class _IntegerRangeValidator(QValidator):
+    """Validate integer text without Qt's signed 32-bit limit."""
+
+    def __init__(self, minimum: float, maximum: float, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._minimum = minimum
+        self._maximum = maximum
+
+    def validate(self, text: str, pos: int) -> tuple[QValidator.State, str, int]:
+        if not re.fullmatch(r"[+-]?[0-9]*", text):
+            return QValidator.State.Invalid, text, pos
+        try:
+            value = int(text)
+        except ValueError:
+            return QValidator.State.Intermediate, text, pos
+        if self._minimum <= value <= self._maximum:
+            return QValidator.State.Acceptable, text, pos
+        return QValidator.State.Intermediate, text, pos
+
+
+def _bounded_number_editor(
+    ptype: PropertyType, minimum: float, maximum: float
+) -> PPropValueWidget:
+    if ptype is PropertyType.Integer and (
+        minimum < DEFAULT_INT_MIN or maximum > DEFAULT_INT_MAX
+    ):
+        editor = StringLineEdit()
+        editor.setValidator(_IntegerRangeValidator(minimum, maximum, editor))
+        return cast("PPropValueWidget", editor)
+    slider = LabeledSlider(is_float=ptype is PropertyType.Float)
+    slider.setRange(minimum, maximum)
+    return cast("PPropValueWidget", slider)
+
+
 class ReadOnlyLabel(QLabel):
     """Label for read-only properties."""
 
@@ -388,11 +424,7 @@ def create_property_editor(setting: DevicePropertySetting) -> PPropValueWidget:
         return cast("PPropValueWidget", wdg)
 
     if ptype in (PropertyType.Integer, PropertyType.Float) and setting.limits:
-        lower, upper = setting.limits
-        is_float = ptype is PropertyType.Float
-        wdg = LabeledSlider(is_float=is_float)
-        wdg.setRange(lower, upper)
-        return cast("PPropValueWidget", wdg)
+        return _bounded_number_editor(ptype, *setting.limits)
 
     if ptype is PropertyType.Integer:
         return cast("PPropValueWidget", IntSpinBox())
@@ -443,10 +475,7 @@ def create_inner_property_widget(
     if ptype in (PropertyType.Integer, PropertyType.Float) and has_limits:
         lower = mmc.getPropertyLowerLimit(device, prop)
         upper = mmc.getPropertyUpperLimit(device, prop)
-        is_float = ptype is PropertyType.Float
-        wdg = LabeledSlider(is_float=is_float)
-        wdg.setRange(lower, upper)
-        return cast("PPropValueWidget", wdg)
+        return _bounded_number_editor(ptype, lower, upper)
 
     # Numeric without limits: just spinbox
     if ptype is PropertyType.Integer:
