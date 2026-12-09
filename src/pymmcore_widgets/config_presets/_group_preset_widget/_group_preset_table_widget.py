@@ -155,7 +155,11 @@ class GroupPresetTableWidget(QWidget):
 
         device, prop, _, dev_prop_val_count = self._get_cfg_data(group, presets[0])
 
-        if len(presets) > 1 or dev_prop_val_count > 1 or dev_prop_val_count == 0:
+        if (
+            len(presets) > 1
+            or dev_prop_val_count != 1
+            or device not in self._mmc.getLoadedDevices()
+        ):
             return PresetsWidget(group, mmcore=self._mmc)
         else:
             return PropertyWidget(device, prop, mmcore=self._mmc)
