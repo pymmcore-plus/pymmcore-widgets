@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from pymmcore_plus import CMMCorePlus
 from qtpy.QtCore import Slot
+from superqt import ensure_main_thread
 
 from pymmcore_widgets.useq_widgets._grid import GridPlanWidget, Mode
 
@@ -50,6 +51,7 @@ class CoreConnectedGridPlanWidget(GridPlanWidget):
         self._update_fov_size()
 
     @Slot()
+    @ensure_main_thread
     def _update_fov_size(self) -> None:
         """Update the FOV size in the grid plan widget."""
         if px := self._mmc.getPixelSizeUm():

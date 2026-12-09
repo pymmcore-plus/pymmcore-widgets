@@ -15,6 +15,7 @@ from qtpy.QtWidgets import (
     QWidgetAction,
     QWizard,
 )
+from superqt import ensure_main_thread
 from superqt.utils import signals_blocked
 from useq import WellPlatePlan
 
@@ -491,6 +492,7 @@ class CoreConnectedPositionTable(PositionTable):
         self._mmc.events.propertyChanged.disconnect(self._on_property_changed)
 
     @Slot()
+    @ensure_main_thread
     def _update_fov_size(self) -> None:
         """Update the FOV size of any grid plan subsequence.
 
